@@ -1235,6 +1235,7 @@ dependencies = [
  "http-body-util",
  "serde",
  "serde_json",
+ "systemcircuit-experiments",
  "systemcircuit-sdk",
  "tokio",
  "tower",
@@ -1246,6 +1247,7 @@ dependencies = [
 name = "systemcircuit-analysis"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "jsonschema",
  "serde",
  "serde_json",
  "systemcircuit-contracts",
@@ -1259,6 +1261,7 @@ name = "systemcircuit-cli"
 version = "0.1.0-alpha.0"
 dependencies = [
  "clap",
+ "jsonschema",
  "serde",
  "serde_json",
  "systemcircuit-analysis",
@@ -1284,6 +1287,12 @@ dependencies = [
 [[package]]
 name = "systemcircuit-experiments"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "systemcircuit-contracts",
+ "thiserror",
+]
 
 [[package]]
 name = "systemcircuit-graph"

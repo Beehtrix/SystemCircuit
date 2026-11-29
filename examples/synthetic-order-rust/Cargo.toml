@@ -18,6 +18,7 @@ systemcircuit-sdk = { path = "../../crates/sdk" }
 
 [dev-dependencies]
 http-body-util = "0.1"
+systemcircuit-experiments = { path = "../../crates/experiments" }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

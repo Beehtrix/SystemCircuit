@@ -8,7 +8,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use systemcircuit_cli::{GraphOutput, ImportOutput, VersionOutput, ViewOutput};
-use systemcircuit_contracts::{GraphSnapshot, SCHEMA_VERSION_V1};
+use systemcircuit_contracts::{
+    ComparisonNodeStatus, ComparisonReport, EvidenceClass, GraphSnapshot, SCHEMA_VERSION_V1,
+};
 use systemcircuit_store::RunManifest;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -486,5 +488,115 @@ fn unknown_gap_warnings_and_lower_bound_are_explicit_in_graph_and_view() {
     assert!(
         html.contains("incomplete_unknown_gap"),
         "sc view HTML must display completeness status badge"
+    );
+}
+
+#[test]
+fn e2e_compare_csharp_and_rust_gold_runs_validates_against_schema() {
+    let tmp = TempTestDir::new("compare-gold");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+
+    let csharp_fixture =
+        workspace_root().join("fixtures/migration/traces/csharp-order-gold.otlp.json");
+    let rust_fixture = workspace_root().join("fixtures/migration/traces/rust-order-gold.otlp.json");
+    let mapping_path = workspace_root().join("fixtures/migration/operation-mapping.v1.json");
+    let schema_path = workspace_root().join("schemas/comparison-report.v1.schema.json");
+
+    run_sc_ok(&[
+        "import",
+        csharp_fixture.to_str().unwrap(),
+        "--run",
+        "csharp-gold-run",
+        "--store",
+        store_str,
+        "--source-revision",
+        "csharp-rev-01",
+        "--workload-id",
+        "order-gold-workload",
+    ]);
+
+    run_sc_ok(&[
+        "import",
+        rust_fixture.to_str().unwrap(),
+        "--run",
+        "rust-gold-run",
+        "--store",
+        store_str,
+        "--source-revision",
+        "rust-rev-01",
+        "--workload-id",
+        "order-gold-workload",
+    ]);
+
+    let compare_stdout = run_sc_ok(&[
+        "compare",
+        "--baseline",
+        "csharp-gold-run",
+        "--candidate",
+        "rust-gold-run",
+        "--mapping",
+        mapping_path.to_str().unwrap(),
+        "--store",
+        store_str,
+    ]);
+
+    // Determinism: running `sc compare` a second time produces byte-identical output.
+    let compare_stdout_2 = run_sc_ok(&[
+        "compare",
+        "--baseline",
+        "csharp-gold-run",
+        "--candidate",
+        "rust-gold-run",
+        "--mapping",
+        mapping_path.to_str().unwrap(),
+        "--store",
+        store_str,
+    ]);
+    assert_eq!(compare_stdout, compare_stdout_2);
+
+    // Validate stdout JSON against schemas/comparison-report.v1.schema.json.
+    let schema_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&schema_path).expect("read comparison schema"))
+            .expect("parse comparison schema");
+    let validator = jsonschema::validator_for(&schema_json).expect("compile comparison schema");
+    let instance: serde_json::Value =
+        serde_json::from_slice(&compare_stdout).expect("parse compare stdout JSON");
+    let errors: Vec<String> = validator
+        .iter_errors(&instance)
+        .map(|err| err.to_string())
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "sc compare output failed comparison-report.v1.schema.json validation:\n{}",
+        errors.join("\n")
+    );
+
+    let report: ComparisonReport =
+        serde_json::from_slice(&compare_stdout).expect("deserialize ComparisonReport");
+    assert_eq!(report.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(report.baseline_run_id, "csharp-gold-run");
+    assert_eq!(report.candidate_run_id, "rust-gold-run");
+    assert_eq!(report.provenance, EvidenceClass::Derived);
+    assert_eq!(report.unmatched_baseline_operations, Vec::<String>::new());
+    assert_eq!(report.unmatched_candidate_operations, Vec::<String>::new());
+    assert_eq!(report.operation_comparisons.len(), 5);
+    assert!(report
+        .operation_comparisons
+        .iter()
+        .all(|op| op.status == ComparisonNodeStatus::Matched));
+
+    let payment = report
+        .operation_comparisons
+        .iter()
+        .find(|op| op.canonical_operation_id == "order.payment")
+        .expect("order.payment comparison");
+    let base_payment_p50 = payment.baseline_exclusive_ns.as_ref().unwrap().p50_ns;
+    let cand_payment_p50 = payment.candidate_exclusive_ns.as_ref().unwrap().p50_ns;
+    assert!(base_payment_p50 > 0);
+    assert!(cand_payment_p50 > 0);
+    assert_eq!(
+        payment.delta_p50_ns,
+        Some(i64::try_from(i128::from(cand_payment_p50) - i128::from(base_payment_p50)).unwrap())
     );
 }

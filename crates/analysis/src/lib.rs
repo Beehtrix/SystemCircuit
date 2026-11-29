@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attribution;
+pub mod compare;
 pub mod critical_path;
 
 /// Version string stamped onto all [`systemcircuit_contracts::EvidenceRecord`] outputs
@@ -14,4 +15,12 @@ pub mod critical_path;
 pub const ALGORITHM_VERSION: &str = "systemcircuit-analysis/0.1.0";
 
 pub use crate::attribution::{attribute_trace, AttributionReport, OperationAttribution};
+pub use crate::compare::{
+    compare, compare_runs, compute_latency_distribution, parse_operation_mappings,
+    WARNING_CANDIDATE_ERROR_RATE_INCREASED, WARNING_COMPARISON_CLOCK_SKEW,
+    WARNING_COMPARISON_INCOMPLETE_DATA, WARNING_COMPARISON_SCENARIO_MISMATCH,
+    WARNING_COMPARISON_WORKLOAD_MISMATCH, WARNING_OPERATION_REMOVED,
+    WARNING_OUTCOME_STRATIFICATION_ERRORS, WARNING_UNMATCHED_BASELINE_OPERATION,
+    WARNING_UNMATCHED_CANDIDATE_OPERATION,
+};
 pub use crate::critical_path::{critical_path, is_blocking_edge, NodeTiming, PathResult};

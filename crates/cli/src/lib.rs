@@ -11,10 +11,13 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
-use systemcircuit_analysis::{attribute_trace, critical_path, AttributionReport, PathResult};
+use systemcircuit_analysis::{
+    attribute_trace, compare_runs, critical_path, parse_operation_mappings, AttributionReport,
+    PathResult,
+};
 use systemcircuit_contracts::{
-    canonical_json_bytes, checked_duration_ns, ContractError, GraphSnapshot, GraphWarning,
-    SCHEMA_VERSION_V1,
+    canonical_json_bytes, checked_duration_ns, ComparisonReport, ContractError, GraphSnapshot,
+    GraphWarning, SCHEMA_VERSION_V1,
 };
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{normalize_with_policy, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
@@ -93,6 +96,22 @@ pub enum Commands {
         /// Output HTML file path.
         #[arg(long)]
         out: PathBuf,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+    },
+
+    /// Compare a baseline run against a candidate run using optional canonical operation mappings.
+    Compare {
+        /// Baseline run identifier in the local run store.
+        #[arg(long)]
+        baseline: String,
+        /// Candidate run identifier in the local run store.
+        #[arg(long)]
+        candidate: String,
+        /// Optional path to a JSON operation mapping file.
+        #[arg(long)]
+        mapping: Option<PathBuf>,
         /// Local run store root directory.
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
         store: PathBuf,
@@ -205,6 +224,15 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
         } => {
             let output = cmd_view(&run, trace.as_deref(), &out, &store)?;
             to_canonical_json_string(&output)
+        }
+        Commands::Compare {
+            baseline,
+            candidate,
+            mapping,
+            store,
+        } => {
+            let report = cmd_compare(&baseline, &candidate, mapping.as_deref(), &store)?;
+            to_canonical_json_string(&report)
         }
     }
 }
@@ -377,6 +405,56 @@ pub fn cmd_view(
         is_lower_bound_only: path_result.is_lower_bound_only,
         warning_count: path_result.warnings.len(),
     })
+}
+
+/// Compares stored graphs of `baseline_run_id` and `candidate_run_id` using optional
+/// canonical operation mappings and returns a deterministic [`ComparisonReport`].
+pub fn cmd_compare(
+    baseline_run_id: &str,
+    candidate_run_id: &str,
+    mapping_path: Option<&Path>,
+    store_dir: &Path,
+) -> Result<ComparisonReport, ContractError> {
+    validate_safe_id(baseline_run_id)?;
+    validate_safe_id(candidate_run_id)?;
+
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    let baseline_snapshots = load_run_snapshots(&store, baseline_run_id)?;
+    let candidate_snapshots = load_run_snapshots(&store, candidate_run_id)?;
+
+    let mappings = match mapping_path {
+        Some(path) => {
+            let raw = read_bounded_bundle(path, DEFAULT_MAX_PAYLOAD_BYTES)?;
+            parse_operation_mappings(&raw)?
+        }
+        None => Vec::new(),
+    };
+
+    compare_runs(&baseline_snapshots, &candidate_snapshots, &mappings)
+}
+
+fn load_run_snapshots(
+    store: &LocalRunStore,
+    run_id: &str,
+) -> Result<Vec<GraphSnapshot>, ContractError> {
+    let manifest = store.read_manifest(run_id)?;
+    let mut snapshots = Vec::new();
+    for key in manifest.artifacts.keys() {
+        if let Some(rest) = key.strip_prefix("graphs/") {
+            if let Some(trace_id) = rest.strip_suffix(".json") {
+                validate_safe_id(trace_id)?;
+                let snapshot: GraphSnapshot = store.read_json_artifact(run_id, key)?;
+                snapshots.push(snapshot);
+            }
+        }
+    }
+    if snapshots.is_empty() {
+        return Err(ContractError::Validation(format!(
+            "no graph artifacts found in run '{run_id}'"
+        )));
+    }
+    snapshots.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));
+    Ok(snapshots)
 }
 
 fn read_bounded_bundle(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ContractError> {

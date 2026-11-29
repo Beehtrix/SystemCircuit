@@ -15,6 +15,7 @@ systemcircuit-graph = { path = "../graph" }
 thiserror.workspace = true
 
 [dev-dependencies]
+jsonschema.workspace = true
 systemcircuit-ingest = { path = "../ingest" }
 
 [lints]
