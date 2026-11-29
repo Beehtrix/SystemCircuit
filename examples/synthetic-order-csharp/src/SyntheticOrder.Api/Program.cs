@@ -15,7 +15,20 @@ builder.Services.AddSingleton(sp =>
 });
 builder.Services.AddSingleton<OrderStore>();
 
+var otlpOutputFile = builder.Configuration["SYNTHETIC_OTLP_FILE"];
+OtlpJsonActivityExporter? configuredOtlpExporter = null;
+if (!string.IsNullOrWhiteSpace(otlpOutputFile))
+{
+    configuredOtlpExporter = new OtlpJsonActivityExporter(outputFilePath: otlpOutputFile);
+    builder.Services.AddSingleton(configuredOtlpExporter);
+}
+
 var app = builder.Build();
+
+if (configuredOtlpExporter is not null)
+{
+    app.Lifetime.ApplicationStopping.Register(() => configuredOtlpExporter.FlushToFile());
+}
 
 app.MapGet("/health", () =>
     Results.Ok(new HealthResponse("ok", "synthetic-order", "csharp")));
@@ -27,13 +40,19 @@ app.MapPost("/orders", async (
     OrderStore store,
     CancellationToken ct) =>
 {
-    using var createActivity = OrderTelemetry.Source.StartActivity("Order.Create");
+    using var createActivity = OrderTelemetry.Source.StartActivity(
+        "Order.Create",
+        ActivityKind.Server,
+        parentContext: default);
     createActivity?.SetTag(OrderTelemetry.OperationIdTag, "order.create");
     createActivity?.SetTag("order.item_count", request.Items?.Count ?? 0);
+    createActivity?.SetTag("http.request.method", httpContext.Request.Method);
+    OrderTelemetry.AttachScenarioId(createActivity, httpContext.Request.Headers);
 
     var validationResult = OrderDomain.ValidateAndPrice(request, options.BrokenParity);
     if (validationResult.Error is not null)
     {
+        OrderTelemetry.RecordHttpOutcome(createActivity, validationResult.Error.StatusCode, validationResult.Error.Message);
         return Results.Json(
             new ErrorResponse(validationResult.Error.Message),
             statusCode: validationResult.Error.StatusCode);
@@ -57,6 +76,7 @@ app.MapPost("/orders", async (
     var inventoryError = await inventoryTask;
     if (inventoryError is not null)
     {
+        OrderTelemetry.RecordHttpOutcome(createActivity, inventoryError.StatusCode, inventoryError.Message);
         return Results.Json(
             new ErrorResponse(inventoryError.Message),
             statusCode: inventoryError.StatusCode);
@@ -65,28 +85,37 @@ app.MapPost("/orders", async (
     var paymentError = await paymentTask;
     if (paymentError is not null)
     {
+        OrderTelemetry.RecordHttpOutcome(createActivity, paymentError.StatusCode, paymentError.Message);
         return Results.Json(
             new ErrorResponse(paymentError.Message),
             statusCode: paymentError.StatusCode);
     }
 
     var order = store.Persist(request, pricing);
+    OrderTelemetry.RecordHttpOutcome(createActivity, StatusCodes.Status201Created);
     return Results.Json(order, statusCode: StatusCodes.Status201Created);
 });
 
-app.MapGet("/orders/{id}", (string id, OrderStore store) =>
+app.MapGet("/orders/{id}", (string id, HttpContext httpContext, OrderStore store) =>
 {
-    using var getActivity = OrderTelemetry.Source.StartActivity("Order.Get");
+    using var getActivity = OrderTelemetry.Source.StartActivity(
+        "Order.Get",
+        ActivityKind.Server,
+        parentContext: default);
     getActivity?.SetTag(OrderTelemetry.OperationIdTag, "order.get");
+    getActivity?.SetTag("http.request.method", httpContext.Request.Method);
+    OrderTelemetry.AttachScenarioId(getActivity, httpContext.Request.Headers);
 
     var order = store.Get(id);
     if (order is null)
     {
+        OrderTelemetry.RecordHttpOutcome(getActivity, StatusCodes.Status404NotFound, "order not found");
         return Results.Json(
             new ErrorResponse("order not found"),
             statusCode: StatusCodes.Status404NotFound);
     }
 
+    OrderTelemetry.RecordHttpOutcome(getActivity, StatusCodes.Status200OK);
     return Results.Ok(order);
 });
 
@@ -98,8 +127,45 @@ public static class OrderTelemetry
 {
     public const string SourceName = "SystemCircuit.SyntheticOrder";
     public const string OperationIdTag = "systemcircuit.operation.id";
+    public const string ScenarioIdTag = "systemcircuit.scenario.id";
+    public const string HeaderScenarioId = "X-SystemCircuit-Scenario-Id";
 
     public static readonly ActivitySource Source = new(SourceName);
+
+    public static void AttachScenarioId(Activity? activity, IHeaderDictionary headers)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+
+        if (headers.TryGetValue(HeaderScenarioId, out var values))
+        {
+            var scenarioId = values.ToString().Trim();
+            if (!string.IsNullOrEmpty(scenarioId))
+            {
+                activity.SetTag(ScenarioIdTag, scenarioId);
+            }
+        }
+    }
+
+    public static void RecordHttpOutcome(Activity? activity, int statusCode, string? errorMessage = null)
+    {
+        if (activity is null)
+        {
+            return;
+        }
+
+        activity.SetTag("http.response.status_code", statusCode);
+        if (statusCode >= 400)
+        {
+            activity.SetStatus(ActivityStatusCode.Error, errorMessage);
+        }
+        else
+        {
+            activity.SetStatus(ActivityStatusCode.Ok);
+        }
+    }
 }
 
 public sealed record OrderServiceOptions(
@@ -185,7 +251,7 @@ public static class OrderDomain
 
     public static ValidationOutcome ValidateAndPrice(CreateOrderRequest request, bool brokenParity)
     {
-        using var activity = OrderTelemetry.Source.StartActivity("Order.Validate");
+        using var activity = OrderTelemetry.Source.StartActivity("Order.Validate", ActivityKind.Internal);
         activity?.SetTag(OrderTelemetry.OperationIdTag, "order.validate");
         activity?.SetTag("order.item_count", request.Items?.Count ?? 0);
 
@@ -270,6 +336,7 @@ public static class OrderDomain
         }
 
         var totalCents = subtotalCents - discountCents;
+        activity?.SetStatus(ActivityStatusCode.Ok);
         return new ValidationOutcome(
             new PricingSummary(subtotalCents, discountCents, totalCents),
             null);
@@ -280,7 +347,7 @@ public static class OrderDomain
         int delayMs,
         CancellationToken ct)
     {
-        using var activity = OrderTelemetry.Source.StartActivity("Inventory.Check");
+        using var activity = OrderTelemetry.Source.StartActivity("Inventory.Check", ActivityKind.Internal);
         activity?.SetTag(OrderTelemetry.OperationIdTag, "order.inventory");
         activity?.SetTag("order.item_count", items.Count);
 
@@ -291,11 +358,13 @@ public static class OrderDomain
 
         if (items.Any(item => string.Equals(item.Sku, OutOfStockSku, StringComparison.Ordinal)))
         {
+            activity?.SetStatus(ActivityStatusCode.Error, "inventory unavailable for requested item");
             return new DomainError(
                 StatusCodes.Status409Conflict,
                 "inventory unavailable for requested item");
         }
 
+        activity?.SetStatus(ActivityStatusCode.Ok);
         return null;
     }
 
@@ -304,7 +373,7 @@ public static class OrderDomain
         int delayMs,
         CancellationToken ct)
     {
-        using var activity = OrderTelemetry.Source.StartActivity("Payment.Authorize");
+        using var activity = OrderTelemetry.Source.StartActivity("Payment.Authorize", ActivityKind.Internal);
         activity?.SetTag(OrderTelemetry.OperationIdTag, "order.payment");
 
         if (delayMs > 0)
@@ -314,11 +383,13 @@ public static class OrderDomain
 
         if (totalCents > MaxPaymentCents)
         {
+            activity?.SetStatus(ActivityStatusCode.Error, "payment authorization declined: order total exceeds limit");
             return new DomainError(
                 StatusCodes.Status402PaymentRequired,
                 "payment authorization declined: order total exceeds limit");
         }
 
+        activity?.SetStatus(ActivityStatusCode.Ok);
         return null;
     }
 }
@@ -331,7 +402,7 @@ public sealed class OrderStore
 
     public OrderResponse Persist(CreateOrderRequest request, PricingSummary pricing)
     {
-        using var activity = OrderTelemetry.Source.StartActivity("Order.Persist");
+        using var activity = OrderTelemetry.Source.StartActivity("Order.Persist", ActivityKind.Internal);
         activity?.SetTag(OrderTelemetry.OperationIdTag, "order.persist");
 
         lock (_gate)
@@ -351,6 +422,7 @@ public sealed class OrderStore
                 PaymentAuthorized: true);
 
             _orders[orderId] = order;
+            activity?.SetStatus(ActivityStatusCode.Ok);
             return order;
         }
     }

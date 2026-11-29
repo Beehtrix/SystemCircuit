@@ -1,0 +1,194 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "synthetic-order"
+            }
+          },
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "rust"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "tracing"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "synthetic_order_rust",
+            "version": "0.1.0-alpha.0"
+          },
+          "spans": [
+            {
+              "traceId": "fe5cb3101d5d156a3807ca9abb1ef70a",
+              "spanId": "063af39daa5d7803",
+              "parentSpanId": "",
+              "name": "order.create",
+              "kind": 2,
+              "startTimeUnixNano": "1795967704650223600",
+              "endTimeUnixNano": "1795967704683217300",
+              "attributes": [
+                {
+                  "key": "systemcircuit.operation.id",
+                  "value": {
+                    "stringValue": "order.create"
+                  }
+                },
+                {
+                  "key": "http.request.method",
+                  "value": {
+                    "stringValue": "POST"
+                  }
+                },
+                {
+                  "key": "order.item_count",
+                  "value": {
+                    "intValue": "2"
+                  }
+                },
+                {
+                  "key": "systemcircuit.scenario.id",
+                  "value": {
+                    "stringValue": "order-create-gold"
+                  }
+                },
+                {
+                  "key": "http.response.status_code",
+                  "value": {
+                    "intValue": "201"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "fe5cb3101d5d156a3807ca9abb1ef70a",
+              "spanId": "178478f9c9c70ba4",
+              "parentSpanId": "063af39daa5d7803",
+              "name": "order.validate",
+              "kind": 1,
+              "startTimeUnixNano": "1795967704650527500",
+              "endTimeUnixNano": "1795967704650557000",
+              "attributes": [
+                {
+                  "key": "systemcircuit.operation.id",
+                  "value": {
+                    "stringValue": "order.validate"
+                  }
+                },
+                {
+                  "key": "order.item_count",
+                  "value": {
+                    "intValue": "2"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "fe5cb3101d5d156a3807ca9abb1ef70a",
+              "spanId": "0fc2e4d47518935b",
+              "parentSpanId": "063af39daa5d7803",
+              "name": "inventory.check",
+              "kind": 1,
+              "startTimeUnixNano": "1795967704650577500",
+              "endTimeUnixNano": "1795967704667425200",
+              "attributes": [
+                {
+                  "key": "systemcircuit.operation.id",
+                  "value": {
+                    "stringValue": "order.inventory"
+                  }
+                },
+                {
+                  "key": "order.item_count",
+                  "value": {
+                    "intValue": "2"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "fe5cb3101d5d156a3807ca9abb1ef70a",
+              "spanId": "703c89e4318b2e56",
+              "parentSpanId": "063af39daa5d7803",
+              "name": "payment.authorize",
+              "kind": 1,
+              "startTimeUnixNano": "1795967704650602700",
+              "endTimeUnixNano": "1795967704683147200",
+              "attributes": [
+                {
+                  "key": "systemcircuit.operation.id",
+                  "value": {
+                    "stringValue": "order.payment"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "fe5cb3101d5d156a3807ca9abb1ef70a",
+              "spanId": "ca174e45048bd68b",
+              "parentSpanId": "703c89e4318b2e56",
+              "name": "payment.limit_check",
+              "kind": 1,
+              "startTimeUnixNano": "1795967704683100700",
+              "endTimeUnixNano": "1795967704683133800",
+              "attributes": [
+                {
+                  "key": "systemcircuit.operation.id",
+                  "value": {
+                    "stringValue": "order.payment"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "fe5cb3101d5d156a3807ca9abb1ef70a",
+              "spanId": "d7a921c884b01d55",
+              "parentSpanId": "063af39daa5d7803",
+              "name": "order.persist",
+              "kind": 1,
+              "startTimeUnixNano": "1795967704683156300",
+              "endTimeUnixNano": "1795967704683176900",
+              "attributes": [
+                {
+                  "key": "systemcircuit.operation.id",
+                  "value": {
+                    "stringValue": "order.persist"
+                  }
+                }
+              ],
+              "status": {
+                "code": 1
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

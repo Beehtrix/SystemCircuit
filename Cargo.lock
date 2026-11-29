@@ -1274,14 +1274,19 @@ version = "0.1.0-alpha.0"
 name = "systemcircuit-graph"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "jsonschema",
  "petgraph",
+ "serde_json",
  "systemcircuit-contracts",
+ "systemcircuit-ingest",
 ]
 
 [[package]]
 name = "systemcircuit-ingest"
 version = "0.1.0-alpha.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "systemcircuit-contracts",
 ]
 

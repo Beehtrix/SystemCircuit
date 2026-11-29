@@ -12,9 +12,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use synthetic_order_rust::{
     build_router, ErrorResponse, HealthResponse, OrderItem, OrderResponse, OrderServiceConfig,
-    CANONICAL_OPERATION_ATTR,
+    OtlpExportTraceServiceRequest, OtlpJsonSpanLayer, CANONICAL_OPERATION_ATTR,
+    CANONICAL_SCENARIO_ATTR, HEADER_SCENARIO_ID,
 };
 use tower::ServiceExt;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::Registry;
 
 #[derive(Debug, Deserialize)]
 struct ContractFixture {
@@ -369,4 +372,212 @@ fn operation_mapping_fixture_is_valid() {
         assert_ne!(entry.csharp_spans.len(), 0);
         assert_ne!(entry.rust_spans.len(), 0);
     }
+}
+
+fn span_string_attr<'a>(span: &'a synthetic_order_rust::OtlpSpan, key: &str) -> Option<&'a str> {
+    span.attributes
+        .iter()
+        .find(|a| a.key == key)
+        .and_then(|a| a.value.string_value.as_deref())
+}
+
+fn span_int_attr<'a>(span: &'a synthetic_order_rust::OtlpSpan, key: &str) -> Option<&'a str> {
+    span.attributes
+        .iter()
+        .find(|a| a.key == key)
+        .and_then(|a| a.value.int_value.as_deref())
+}
+
+fn verify_span_invariants(spans: &[synthetic_order_rust::OtlpSpan]) {
+    let trace_id = &spans[0].trace_id;
+    assert_eq!(trace_id.len(), 32);
+    assert!(trace_id
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+
+    let mut span_ids = std::collections::HashSet::new();
+    for span in spans {
+        assert_eq!(&span.trace_id, trace_id);
+        assert_eq!(span.span_id.len(), 16);
+        assert!(span
+            .span_id
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(span_ids.insert(span.span_id.clone()));
+
+        let start_ns: u64 = span
+            .start_time_unix_nano
+            .parse()
+            .expect("start_time_unix_nano must be u64");
+        let end_ns: u64 = span
+            .end_time_unix_nano
+            .parse()
+            .expect("end_time_unix_nano must be u64");
+        assert!(start_ns > 0);
+        assert!(
+            end_ns >= start_ns,
+            "span {} has negative duration",
+            span.name
+        );
+        assert_eq!(span.status.code, 1);
+    }
+}
+
+fn verify_gold_otlp_bundle(parsed: &OtlpExportTraceServiceRequest) {
+    assert_eq!(parsed.resource_spans.len(), 1);
+
+    let resource_span = &parsed.resource_spans[0];
+    let service_name = resource_span
+        .resource
+        .attributes
+        .iter()
+        .find(|a| a.key == "service.name")
+        .and_then(|a| a.value.string_value.as_deref());
+    let sdk_language = resource_span
+        .resource
+        .attributes
+        .iter()
+        .find(|a| a.key == "telemetry.sdk.language")
+        .and_then(|a| a.value.string_value.as_deref());
+    assert_eq!(service_name, Some("synthetic-order"));
+    assert_eq!(sdk_language, Some("rust"));
+
+    assert_eq!(resource_span.scope_spans.len(), 1);
+    let spans = &resource_span.scope_spans[0].spans;
+    assert_eq!(spans.len(), 6);
+    verify_span_invariants(spans);
+
+    let find_span = |name: &str| {
+        spans
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing expected span '{name}'"))
+    };
+
+    let root = find_span("order.create");
+    let validate = find_span("order.validate");
+    let inventory = find_span("inventory.check");
+    let payment = find_span("payment.authorize");
+    let payment_limit = find_span("payment.limit_check");
+    let persist = find_span("order.persist");
+
+    assert_eq!(
+        span_string_attr(root, CANONICAL_OPERATION_ATTR),
+        Some("order.create")
+    );
+    assert_eq!(
+        span_string_attr(validate, CANONICAL_OPERATION_ATTR),
+        Some("order.validate")
+    );
+    assert_eq!(
+        span_string_attr(inventory, CANONICAL_OPERATION_ATTR),
+        Some("order.inventory")
+    );
+    assert_eq!(
+        span_string_attr(payment, CANONICAL_OPERATION_ATTR),
+        Some("order.payment")
+    );
+    assert_eq!(
+        span_string_attr(payment_limit, CANONICAL_OPERATION_ATTR),
+        Some("order.payment")
+    );
+    assert_eq!(
+        span_string_attr(persist, CANONICAL_OPERATION_ATTR),
+        Some("order.persist")
+    );
+
+    assert_eq!(root.parent_span_id, "");
+    assert_eq!(root.kind, 2); // SPAN_KIND_SERVER
+    assert_eq!(
+        span_string_attr(root, CANONICAL_SCENARIO_ATTR),
+        Some("order-create-gold")
+    );
+    assert_eq!(span_string_attr(root, "http.request.method"), Some("POST"));
+    assert_eq!(
+        span_int_attr(root, "http.response.status_code"),
+        Some("201")
+    );
+
+    assert_eq!(validate.parent_span_id, root.span_id);
+    assert_eq!(inventory.parent_span_id, root.span_id);
+    assert_eq!(payment.parent_span_id, root.span_id);
+    assert_eq!(payment_limit.parent_span_id, payment.span_id);
+    assert_eq!(persist.parent_span_id, root.span_id);
+}
+
+#[tokio::test]
+async fn otlp_json_layer_captures_real_gold_order_trace_and_writes_golden_bundle() {
+    let golden_trace_path = fixtures_dir()
+        .join("traces")
+        .join("rust-order-gold.otlp.json");
+
+    let _ = tracing::subscriber::set_global_default(Registry::default());
+
+    let otlp_layer = OtlpJsonSpanLayer::new("synthetic-order");
+    let subscriber = Registry::default().with(otlp_layer.clone());
+    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+
+    let app = build_router(OrderServiceConfig {
+        broken_parity: false,
+        inventory_delay_ms: 15,
+        payment_delay_ms: 20,
+    });
+
+    let body = serde_json::json!({
+        "customer_tier": "gold",
+        "items": [
+            { "sku": "WIDGET-001", "quantity": 2, "unit_price_cents": 5000 },
+            { "sku": "GADGET-002", "quantity": 1, "unit_price_cents": 2000 }
+        ]
+    });
+
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/orders")
+        .header("content-type", "application/json")
+        .header(HEADER_SCENARIO_ID, "order-create-gold")
+        .body(Body::from(
+            serde_json::to_vec(&body).expect("serialize request body"),
+        ))
+        .expect("build request");
+
+    let response = app.clone().oneshot(request).await.expect("router oneshot");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("collect body")
+        .to_bytes()
+        .to_vec();
+
+    assert_eq!(status, StatusCode::CREATED);
+    let created: OrderResponse = serde_json::from_slice(&bytes).expect("parse order response");
+    assert_eq!(created.subtotal_cents, 12_000);
+    assert_eq!(created.discount_cents, 1_200);
+    assert_eq!(created.total_cents, 10_800);
+
+    let otlp_json = otlp_layer.to_json_pretty().expect("serialize OTLP JSON");
+    assert!(
+        !otlp_json.to_ascii_uppercase().contains("WIDGET-001"),
+        "OTLP trace must not contain sensitive SKU payload"
+    );
+    assert!(
+        !otlp_json.to_ascii_uppercase().contains("GADGET-002"),
+        "OTLP trace must not contain sensitive SKU payload"
+    );
+
+    let parsed: OtlpExportTraceServiceRequest =
+        serde_json::from_str(&otlp_json).expect("deserialize OTLP JSON");
+    verify_gold_otlp_bundle(&parsed);
+
+    otlp_layer
+        .write_to_file(&golden_trace_path)
+        .expect("write Rust golden OTLP trace bundle");
+    assert!(golden_trace_path.exists());
+
+    let disk_raw = std::fs::read_to_string(&golden_trace_path).expect("read written OTLP trace");
+    let disk_json: Value = serde_json::from_str(&disk_raw).expect("parse written OTLP trace");
+    assert!(disk_json.get("resourceSpans").is_some());
 }

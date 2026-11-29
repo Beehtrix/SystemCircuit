@@ -9,7 +9,12 @@ description = "Temporal execution DAG construction, completeness checks, and clo
 
 [dependencies]
 systemcircuit-contracts = { path = "../contracts" }
+systemcircuit-ingest = { path = "../ingest" }
 petgraph = { workspace = true }
+
+[dev-dependencies]
+jsonschema = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

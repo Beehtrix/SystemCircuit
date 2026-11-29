@@ -1,0 +1,25 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "order-service" } }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "spanId": "1111111111111111",
+              "name": "time.travel",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1732896000050000000",
+              "endTimeUnixNano": "1732896000010000000"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,19 +1,22 @@
-//! OTLP trace ingestion and normalization (implemented in M1 / B06).
+//! OpenTelemetry OTLP/JSON trace ingestion, validation, redaction, and deduplication.
+//!
+//! All telemetry and metadata are treated as untrusted input: strict resource limits are enforced
+//! before and during parsing, sensitive and non-allowlisted attributes are stripped via
+//! [`systemcircuit_contracts::sanitize_attributes`], timestamps use checked integer nanoseconds,
+//! and outputs are deterministically sorted and deduplicated.
 
 #![forbid(unsafe_code)]
 
-use systemcircuit_contracts::ContractError;
+pub mod normalize;
+mod otlp;
+pub mod policy;
 
-/// Placeholder normalized run container for M0 interface compilation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NormalizedRun {
-    pub run_id: String,
-    pub trace_count: usize,
-}
-
-/// Normalize an offline OTLP bundle into a validated `NormalizedRun` (M1 implementation).
-pub fn normalize(_bundle_bytes: &[u8]) -> Result<NormalizedRun, ContractError> {
-    Err(ContractError::Unsupported(
-        "OTLP normalization is scheduled for M1 (B06)".to_string(),
-    ))
-}
+pub use crate::normalize::{
+    normalize, normalize_with_policy, NormalizedLink, NormalizedRun, NormalizedSpan,
+    NormalizedTrace, WARNING_DUPLICATE_SPAN_ID,
+};
+pub use crate::policy::{
+    IngestLimits, IngestPolicy, DEFAULT_MAX_ATTRIBUTES_PER_SPAN, DEFAULT_MAX_ATTR_VALUE_LEN,
+    DEFAULT_MAX_LINKS_PER_SPAN, DEFAULT_MAX_PAYLOAD_BYTES, DEFAULT_MAX_SPANS_PER_TRACE,
+    DEFAULT_MAX_TOTAL_SPANS, DEFAULT_MAX_TRACES,
+};

@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod otlp;
+
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,11 +13,21 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+pub use otlp::{
+    OtlpAnyValue, OtlpExportTraceServiceRequest, OtlpInstrumentationScope, OtlpJsonSpanLayer,
+    OtlpKeyValue, OtlpResource, OtlpResourceSpans, OtlpScopeSpans, OtlpSpan, OtlpStatus,
+};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 /// Canonical attribute key re-exported from `systemcircuit-sdk` for parity checks.
 pub const CANONICAL_OPERATION_ATTR: &str = systemcircuit_sdk::ATTR_OPERATION_ID;
+
+/// Canonical scenario attribute key re-exported from `systemcircuit-sdk`.
+pub const CANONICAL_SCENARIO_ATTR: &str = systemcircuit_sdk::ATTR_SCENARIO_ID;
+
+/// Header name to attach a canonical `systemcircuit.scenario.id` tag to a request span.
+pub const HEADER_SCENARIO_ID: &str = "x-systemcircuit-scenario-id";
 
 /// Maximum simulated dependency delay accepted via config or headers (5 seconds).
 pub const MAX_SIMULATED_DELAY_MS: u64 = 5_000;
@@ -227,36 +239,68 @@ async fn create_order_handler(
     headers: HeaderMap,
     Json(payload): Json<CreateOrderRequest>,
 ) -> Result<(StatusCode, Json<OrderResponse>), ApiError> {
+    let scenario_id = headers
+        .get(HEADER_SCENARIO_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
     let span = tracing::info_span!(
         "order.create",
+        otel.kind = "server",
         systemcircuit.operation.id = "order.create",
+        systemcircuit.scenario.id = tracing::field::Empty,
+        http.request.method = "POST",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        otel.status_message = tracing::field::Empty,
         order.item_count = payload.items.len()
     );
+    if let Some(scenario) = scenario_id {
+        span.record(CANONICAL_SCENARIO_ATTR, scenario);
+    }
 
     async move {
-        let pricing = validate_and_price(&payload, state.config.broken_parity)?;
+        let outcome: Result<(StatusCode, Json<OrderResponse>), ApiError> = async {
+            let pricing = validate_and_price(&payload, state.config.broken_parity)?;
 
-        let inventory_delay_ms = parse_header_delay(
-            &headers,
-            HEADER_INVENTORY_DELAY_MS,
-            state.config.inventory_delay_ms,
-        );
-        let payment_delay_ms = parse_header_delay(
-            &headers,
-            HEADER_PAYMENT_DELAY_MS,
-            state.config.payment_delay_ms,
-        );
+            let inventory_delay_ms = parse_header_delay(
+                &headers,
+                HEADER_INVENTORY_DELAY_MS,
+                state.config.inventory_delay_ms,
+            );
+            let payment_delay_ms = parse_header_delay(
+                &headers,
+                HEADER_PAYMENT_DELAY_MS,
+                state.config.payment_delay_ms,
+            );
 
-        let (inventory_result, payment_result) = tokio::join!(
-            check_inventory(&payload.items, inventory_delay_ms),
-            authorize_payment(pricing.total, payment_delay_ms),
-        );
+            let (inventory_result, payment_result) = tokio::join!(
+                check_inventory(&payload.items, inventory_delay_ms),
+                authorize_payment(pricing.total, payment_delay_ms),
+            );
 
-        inventory_result?;
-        payment_result?;
+            inventory_result?;
+            payment_result?;
 
-        let order = persist_order(&state.store, payload, pricing)?;
-        Ok((StatusCode::CREATED, Json(order)))
+            let order = persist_order(&state.store, payload, pricing)?;
+            Ok((StatusCode::CREATED, Json(order)))
+        }
+        .await;
+
+        let current = tracing::Span::current();
+        match &outcome {
+            Ok((status, _)) => {
+                current.record("http.response.status_code", i64::from(status.as_u16()));
+                current.record("otel.status_code", "OK");
+            }
+            Err(err) => {
+                current.record("http.response.status_code", i64::from(err.status.as_u16()));
+                current.record("otel.status_code", "ERROR");
+                current.record("otel.status_message", err.message.as_str());
+            }
+        }
+        outcome
     }
     .instrument(span)
     .await
@@ -430,20 +474,58 @@ fn persist_order(
 
 async fn get_order_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(order_id): Path<String>,
 ) -> Result<Json<OrderResponse>, ApiError> {
-    let span = tracing::info_span!("order.get", systemcircuit.operation.id = "order.get");
+    let scenario_id = headers
+        .get(HEADER_SCENARIO_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    let span = tracing::info_span!(
+        "order.get",
+        otel.kind = "server",
+        systemcircuit.operation.id = "order.get",
+        systemcircuit.scenario.id = tracing::field::Empty,
+        http.request.method = "GET",
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+        otel.status_message = tracing::field::Empty
+    );
+    if let Some(scenario) = scenario_id {
+        span.record(CANONICAL_SCENARIO_ATTR, scenario);
+    }
 
     async move {
-        let guard = state.store.lock().map_err(|_| {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "order store unavailable")
-        })?;
-        guard
-            .orders
-            .get(&order_id)
-            .cloned()
-            .map(Json)
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "order not found"))
+        let outcome = {
+            let guard = state.store.lock().map_err(|_| {
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "order store unavailable")
+            });
+            match guard {
+                Ok(guard) => guard
+                    .orders
+                    .get(&order_id)
+                    .cloned()
+                    .map(Json)
+                    .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "order not found")),
+                Err(err) => Err(err),
+            }
+        };
+
+        let current = tracing::Span::current();
+        match &outcome {
+            Ok(_) => {
+                current.record("http.response.status_code", 200_i64);
+                current.record("otel.status_code", "OK");
+            }
+            Err(err) => {
+                current.record("http.response.status_code", i64::from(err.status.as_u16()));
+                current.record("otel.status_code", "ERROR");
+                current.record("otel.status_message", err.message.as_str());
+            }
+        }
+        outcome
     }
     .instrument(span)
     .await

@@ -1,0 +1,25 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "order-service" } }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "spans": [
+            {
+              "traceId": "",
+              "spanId": "",
+              "name": "missing.ids",
+              "kind": 1,
+              "startTimeUnixNano": "1732896000000000000",
+              "endTimeUnixNano": "1732896000010000000"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

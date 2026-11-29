@@ -1,0 +1,95 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "order-service" } },
+          { "key": "host.name", "value": { "stringValue": "order-node-01" } },
+          { "key": "telemetry.sdk.language", "value": { "stringValue": "rust" } },
+          { "key": "systemcircuit.clock.quality", "value": { "stringValue": "monotonic_local" } },
+          { "key": "systemcircuit.sampling.policy", "value": { "stringValue": "always_on" } },
+          { "key": "api.secret", "value": { "stringValue": "should-never-appear" } }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "systemcircuit.synthetic.order",
+            "version": "0.1.0"
+          },
+          "spans": [
+            {
+              "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "spanId": "00f067aa0ba902b7",
+              "parentSpanId": "",
+              "name": "POST /orders",
+              "kind": "SPAN_KIND_SERVER",
+              "startTimeUnixNano": "1732896000000000000",
+              "endTimeUnixNano": "1732896000100000000",
+              "attributes": [
+                { "key": "systemcircuit.operation.id", "value": { "stringValue": "order.checkout" } },
+                { "key": "systemcircuit.scenario.id", "value": { "stringValue": "checkout-steady-v1" } },
+                { "key": "http.request.method", "value": { "stringValue": "POST" } },
+                { "key": "http.route", "value": { "stringValue": "/orders" } },
+                { "key": "http.response.status_code", "value": { "intValue": 200 } },
+                { "key": "authorization", "value": { "stringValue": "Bearer super-secret-token-123" } },
+                { "key": "http.request.header.cookie", "value": { "stringValue": "session=xyz" } },
+                { "key": "user_id", "value": { "stringValue": "synthetic-user-42" } },
+                { "key": "request.body", "value": { "stringValue": "{\"items\":1}" } },
+                { "key": "custom.unlisted.flag", "value": { "boolValue": true } }
+              ],
+              "status": {
+                "code": "STATUS_CODE_OK"
+              }
+            },
+            {
+              "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "spanId": "1111111111111111",
+              "parentSpanId": "00f067aa0ba902b7",
+              "name": "inventory.check",
+              "kind": 3,
+              "startTimeUnixNano": 1732896000010000000,
+              "endTimeUnixNano": 1732896000080000000,
+              "attributes": [
+                { "key": "systemcircuit.operation.id", "value": { "stringValue": "order.inventory" } },
+                { "key": "db.system", "value": { "stringValue": "postgresql" } },
+                { "key": "db.operation.name", "value": { "stringValue": "SELECT" } },
+                { "key": "db.connection_string", "value": { "stringValue": "postgres://user:pass@localhost/orders" } },
+                { "key": "retry.attempt", "value": { "intValue": "0" } }
+              ],
+              "status": {
+                "code": 1
+              }
+            },
+            {
+              "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+              "spanId": "2222222222222222",
+              "parentSpanId": "00f067aa0ba902b7",
+              "name": "pricing.quote",
+              "kind": "SPAN_KIND_INTERNAL",
+              "startTimeUnixNano": "1732896000010000000",
+              "endTimeUnixNano": "1732896000050000000",
+              "attributes": [
+                { "key": "systemcircuit.operation.id", "value": { "stringValue": "order.pricing" } },
+                { "key": "pricing.discount_ratio", "value": { "doubleValue": 0.15 } }
+              ],
+              "links": [
+                {
+                  "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+                  "spanId": "1111111111111111",
+                  "attributes": [
+                    { "key": "systemcircuit.edge.kind", "value": { "stringValue": "follows_from" } },
+                    { "key": "auth_token", "value": { "stringValue": "leak-me-not" } }
+                  ]
+                }
+              ],
+              "status": {
+                "code": 0
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

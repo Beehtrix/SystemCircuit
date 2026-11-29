@@ -1,0 +1,466 @@
+//! Integration tests for OTLP/JSON ingestion, validation, redaction, limits, and determinism.
+
+use std::path::PathBuf;
+
+use systemcircuit_contracts::{ContractError, NodeStatus};
+use systemcircuit_ingest::{
+    normalize, normalize_with_policy, IngestLimits, IngestPolicy, WARNING_DUPLICATE_SPAN_ID,
+};
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/synthetic/otlp")
+        .join(name);
+    std::fs::read(&path)
+        .unwrap_or_else(|err| panic!("failed reading fixture {}: {err}", path.display()))
+}
+
+#[test]
+fn valid_order_trace_normalizes_and_redacts_secrets() {
+    let bytes = fixture_bytes("valid_order_trace.otlp.json");
+    let policy = IngestPolicy {
+        run_id: "run-order-001".to_owned(),
+        source_revision: "abc1234".to_owned(),
+        workload_id: "checkout-steady-v1".to_owned(),
+        ..IngestPolicy::default()
+    };
+
+    let run = normalize_with_policy(&bytes, &policy).expect("valid OTLP fixture must normalize");
+    assert_eq!(run.run_id, "run-order-001");
+    assert_eq!(run.source_revision, "abc1234");
+    assert_eq!(run.workload_id, "checkout-steady-v1");
+    assert_eq!(run.input_sha256.len(), 64);
+    assert_eq!(run.total_spans_seen, 3);
+    assert_eq!(run.total_spans_kept, 3);
+    assert_eq!(run.total_duplicates_removed, 0);
+    assert_eq!(run.warnings, Vec::new());
+    assert_eq!(run.traces.len(), 1);
+
+    let trace = &run.traces[0];
+    assert_eq!(trace.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    assert_eq!(trace.spans.len(), 3);
+    assert_eq!(trace.duplicate_span_ids, Vec::<String>::new());
+    // Dropped span+link attributes:
+    // root: authorization, http.request.header.cookie, user_id, request.body, custom.unlisted.flag (5)
+    // inventory: db.connection_string (1)
+    // pricing: pricing.discount_ratio (1) + link auth_token (1) = 8 total
+    assert_eq!(trace.dropped_attribute_count, 8);
+
+    // Deterministic order: (start_utc_ns, span_id)
+    let root = &trace.spans[0];
+    assert_eq!(root.span_id, "00f067aa0ba902b7");
+    assert_eq!(root.parent_span_id, None);
+    assert_eq!(
+        root.canonical_operation_id.as_deref(),
+        Some("order.checkout")
+    );
+    assert_eq!(root.service, "order-service");
+    assert_eq!(root.host.as_deref(), Some("order-node-01"));
+    assert_eq!(
+        root.instrumentation_scope.as_deref(),
+        Some("systemcircuit.synthetic.order@0.1.0")
+    );
+    assert_eq!(root.kind, "server");
+    assert_eq!(root.duration_ns, 100_000_000);
+    assert_eq!(root.status, NodeStatus::Ok);
+    assert_eq!(
+        root.attributes
+            .get("http.response.status_code")
+            .map(String::as_str),
+        Some("200")
+    );
+    assert_eq!(
+        root.attributes
+            .get("telemetry.sdk.language")
+            .map(String::as_str),
+        Some("rust")
+    );
+
+    let inventory = &trace.spans[1];
+    assert_eq!(inventory.span_id, "1111111111111111");
+    assert_eq!(
+        inventory.parent_span_id.as_deref(),
+        Some("00f067aa0ba902b7")
+    );
+    assert_eq!(
+        inventory.canonical_operation_id.as_deref(),
+        Some("order.inventory")
+    );
+    assert_eq!(inventory.kind, "client");
+    assert_eq!(inventory.duration_ns, 70_000_000);
+    assert_eq!(inventory.status, NodeStatus::Ok);
+    assert_eq!(
+        inventory
+            .attributes
+            .get("retry.attempt")
+            .map(String::as_str),
+        Some("0")
+    );
+
+    let pricing = &trace.spans[2];
+    assert_eq!(pricing.span_id, "2222222222222222");
+    assert_eq!(pricing.kind, "internal");
+    assert_eq!(pricing.duration_ns, 40_000_000);
+    assert_eq!(pricing.status, NodeStatus::Unset);
+    assert_eq!(pricing.links.len(), 1);
+    assert_eq!(
+        pricing.links[0]
+            .attributes
+            .get("systemcircuit.edge.kind")
+            .map(String::as_str),
+        Some("follows_from")
+    );
+    assert!(!pricing.links[0].attributes.contains_key("auth_token"));
+
+    // Verify no sensitive keys or secret values leaked anywhere in serialized output.
+    let serialized = serde_json::to_string(&run).expect("NormalizedRun must serialize");
+    for forbidden in [
+        "super-secret-token-123",
+        "session=xyz",
+        "synthetic-user-42",
+        "postgres://user:pass",
+        "should-never-appear",
+        "leak-me-not",
+        "authorization",
+        "connection_string",
+    ] {
+        assert!(
+            !serialized.contains(forbidden),
+            "redacted token/value '{forbidden}' leaked into normalized output"
+        );
+    }
+}
+
+#[test]
+fn duplicate_spans_are_deduplicated_with_warning() {
+    let bytes = fixture_bytes("duplicate_spans.otlp.json");
+    let run = normalize(&bytes).expect("duplicate spans fixture must normalize");
+
+    assert_eq!(run.total_spans_seen, 4);
+    assert_eq!(run.total_spans_kept, 2);
+    assert_eq!(run.total_duplicates_removed, 2);
+    assert_eq!(run.traces.len(), 1);
+
+    let trace = &run.traces[0];
+    assert_eq!(trace.spans.len(), 2);
+    assert_eq!(trace.duplicate_span_ids, vec!["0000000000000002"]);
+    assert_eq!(trace.spans[0].duplicate_count, 0);
+    assert_eq!(trace.spans[1].duplicate_count, 2);
+    assert_eq!(trace.warnings.len(), 1);
+    assert_eq!(trace.warnings[0].code, WARNING_DUPLICATE_SPAN_ID);
+    assert_eq!(trace.warnings[0].node_ids, vec!["0000000000000002"]);
+    assert_eq!(run.warnings, trace.warnings);
+}
+
+#[test]
+fn invalid_malformed_fixture_is_rejected() {
+    let bytes = fixture_bytes("invalid_malformed.otlp.json");
+    let err = normalize(&bytes).expect_err("malformed JSON must be rejected");
+    assert!(
+        matches!(err, ContractError::Serialization(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn invalid_missing_ids_fixture_is_rejected() {
+    let bytes = fixture_bytes("invalid_missing_ids.otlp.json");
+    let err = normalize(&bytes).expect_err("missing traceId/spanId must be rejected");
+    assert!(
+        matches!(err, ContractError::Validation(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn invalid_negative_duration_fixture_is_rejected() {
+    let bytes = fixture_bytes("invalid_negative_duration.otlp.json");
+    let err = normalize(&bytes).expect_err("negative span duration must be rejected");
+    assert!(
+        matches!(err, ContractError::Validation(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn cross_span_clock_skew_is_preserved() {
+    let payload = br#"{
+      "resourceSpans": [{
+        "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "svc-a" } }] },
+        "scopeSpans": [{
+          "spans": [
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "aaaaaaaaaaaaaaaa",
+              "name": "parent",
+              "kind": 2,
+              "startTimeUnixNano": "1000000",
+              "endTimeUnixNano": "2000000"
+            },
+            {
+              "traceId": "11111111111111111111111111111111",
+              "spanId": "bbbbbbbbbbbbbbbb",
+              "parentSpanId": "aaaaaaaaaaaaaaaa",
+              "name": "child-skewed-early",
+              "kind": 3,
+              "startTimeUnixNano": "950000",
+              "endTimeUnixNano": "1500000"
+            }
+          ]
+        }]
+      }]
+    }"#;
+
+    let run = normalize(payload).expect("cross-span clock skew must be preserved");
+    assert_eq!(run.traces[0].spans.len(), 2);
+    // Child starts earlier due to skew, so deterministic (start_utc_ns, span_id) places it first.
+    assert_eq!(run.traces[0].spans[0].span_id, "bbbbbbbbbbbbbbbb");
+    assert_eq!(run.traces[0].spans[0].duration_ns, 550_000);
+    assert_eq!(run.traces[0].spans[1].span_id, "aaaaaaaaaaaaaaaa");
+    assert_eq!(run.traces[0].spans[1].duration_ns, 1_000_000);
+}
+
+#[test]
+fn sensitive_keys_are_stripped_even_if_misconfigured_in_allowlist() {
+    let payload = br#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [{
+            "traceId": "22222222222222222222222222222222",
+            "spanId": "cccccccccccccccc",
+            "name": "auth.op",
+            "startTimeUnixNano": "100",
+            "endTimeUnixNano": "200",
+            "attributes": [
+              { "key": "authorization", "value": { "stringValue": "Bearer topsecret" } },
+              { "key": "custom.api_token", "value": { "stringValue": "tok_123" } },
+              { "key": "http.request.method", "value": { "stringValue": "GET" } }
+            ]
+          }]
+        }]
+      }]
+    }"#;
+
+    let mut policy = IngestPolicy::default();
+    policy.attribute_allowlist.push("authorization".to_owned());
+    policy
+        .attribute_allowlist
+        .push("custom.api_token".to_owned());
+
+    let run = normalize_with_policy(payload, &policy).expect("should normalize with redaction");
+    let attrs = &run.traces[0].spans[0].attributes;
+    assert!(!attrs.contains_key("authorization"));
+    assert!(!attrs.contains_key("custom.api_token"));
+    assert_eq!(
+        attrs.get("http.request.method").map(String::as_str),
+        Some("GET")
+    );
+}
+
+#[test]
+fn enforces_payload_size_limit() {
+    let bytes = fixture_bytes("valid_order_trace.otlp.json");
+    let policy = IngestPolicy {
+        limits: IngestLimits {
+            max_payload_bytes: 64,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+
+    let err = normalize_with_policy(&bytes, &policy).expect_err("oversize payload must fail");
+    assert!(
+        matches!(err, ContractError::LimitExceeded(_)),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn enforces_max_total_spans_and_max_spans_per_trace() {
+    let bytes = fixture_bytes("valid_order_trace.otlp.json");
+
+    let policy_total = IngestPolicy {
+        limits: IngestLimits {
+            max_total_spans: 2,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+    let err = normalize_with_policy(&bytes, &policy_total)
+        .expect_err("exceeding max_total_spans must fail");
+    assert!(matches!(err, ContractError::LimitExceeded(_)));
+
+    let policy_per_trace = IngestPolicy {
+        limits: IngestLimits {
+            max_spans_per_trace: 2,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+    let err = normalize_with_policy(&bytes, &policy_per_trace)
+        .expect_err("exceeding max_spans_per_trace must fail");
+    assert!(matches!(err, ContractError::LimitExceeded(_)));
+}
+
+#[test]
+fn enforces_max_traces_attributes_value_len_and_links() {
+    let two_traces = br#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [
+            { "traceId": "11111111111111111111111111111111", "spanId": "1111111111111111", "name": "a", "startTimeUnixNano": "1", "endTimeUnixNano": "2" },
+            { "traceId": "22222222222222222222222222222222", "spanId": "2222222222222222", "name": "b", "startTimeUnixNano": "1", "endTimeUnixNano": "2" }
+          ]
+        }]
+      }]
+    }"#;
+    let max_traces_policy = IngestPolicy {
+        limits: IngestLimits {
+            max_traces: 1,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+    assert!(matches!(
+        normalize_with_policy(two_traces, &max_traces_policy),
+        Err(ContractError::LimitExceeded(_))
+    ));
+
+    let bytes = fixture_bytes("valid_order_trace.otlp.json");
+
+    let max_attrs_policy = IngestPolicy {
+        limits: IngestLimits {
+            max_attributes_per_span: 2,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+    assert!(matches!(
+        normalize_with_policy(&bytes, &max_attrs_policy),
+        Err(ContractError::LimitExceeded(_))
+    ));
+
+    let max_val_len_policy = IngestPolicy {
+        limits: IngestLimits {
+            max_attr_value_len: 8,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+    assert!(matches!(
+        normalize_with_policy(&bytes, &max_val_len_policy),
+        Err(ContractError::LimitExceeded(_))
+    ));
+
+    let max_links_policy = IngestPolicy {
+        limits: IngestLimits {
+            max_links_per_span: 0,
+            ..IngestLimits::default()
+        },
+        ..IngestPolicy::default()
+    };
+    assert!(matches!(
+        normalize_with_policy(&bytes, &max_links_policy),
+        Err(ContractError::LimitExceeded(_))
+    ));
+}
+
+#[test]
+fn normalization_is_deterministic_across_input_permutations() {
+    let bundle_a = br#"{
+      "resourceSpans": [{
+        "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "svc" } }] },
+        "scopeSpans": [{
+          "spans": [
+            { "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "spanId": "0000000000000002", "name": "b2", "kind": 1, "startTimeUnixNano": "200", "endTimeUnixNano": "300" },
+            { "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "0000000000000002", "name": "a2", "kind": 1, "startTimeUnixNano": "200", "endTimeUnixNano": "400" },
+            { "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "0000000000000001", "name": "a1", "kind": 2, "startTimeUnixNano": "100", "endTimeUnixNano": "500" },
+            { "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "0000000000000002", "name": "a2", "kind": 1, "startTimeUnixNano": "200", "endTimeUnixNano": "400" }
+          ]
+        }]
+      }]
+    }"#;
+
+    let bundle_b = br#"{
+      "resourceSpans": [{
+        "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "svc" } }] },
+        "scopeSpans": [{
+          "spans": [
+            { "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "0000000000000001", "name": "a1", "kind": 2, "startTimeUnixNano": "100", "endTimeUnixNano": "500" },
+            { "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "0000000000000002", "name": "a2", "kind": 1, "startTimeUnixNano": "200", "endTimeUnixNano": "400" },
+            { "traceId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "spanId": "0000000000000002", "name": "b2", "kind": 1, "startTimeUnixNano": "200", "endTimeUnixNano": "300" },
+            { "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "spanId": "0000000000000002", "name": "a2", "kind": 1, "startTimeUnixNano": "200", "endTimeUnixNano": "400" }
+          ]
+        }]
+      }]
+    }"#;
+
+    let run_a = normalize(bundle_a).expect("bundle A must normalize");
+    let run_b = normalize(bundle_b).expect("bundle B must normalize");
+
+    assert_eq!(run_a.traces, run_b.traces);
+    assert_eq!(run_a.warnings, run_b.warnings);
+    assert_eq!(run_a.total_spans_seen, run_b.total_spans_seen);
+    assert_eq!(run_a.total_spans_kept, run_b.total_spans_kept);
+    assert_eq!(
+        run_a.total_duplicates_removed,
+        run_b.total_duplicates_removed
+    );
+    assert_ne!(run_a.input_sha256, run_b.input_sha256);
+}
+
+#[test]
+fn rejects_invalid_kind_status_and_all_zero_ids() {
+    let bad_kind = br#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [{
+            "traceId": "11111111111111111111111111111111",
+            "spanId": "1111111111111111",
+            "kind": 99,
+            "startTimeUnixNano": "1",
+            "endTimeUnixNano": "2"
+          }]
+        }]
+      }]
+    }"#;
+    assert!(matches!(
+        normalize(bad_kind),
+        Err(ContractError::Validation(_))
+    ));
+
+    let bad_status = br#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [{
+            "traceId": "11111111111111111111111111111111",
+            "spanId": "1111111111111111",
+            "status": { "code": "STATUS_CODE_BOGUS" },
+            "startTimeUnixNano": "1",
+            "endTimeUnixNano": "2"
+          }]
+        }]
+      }]
+    }"#;
+    assert!(matches!(
+        normalize(bad_status),
+        Err(ContractError::Validation(_))
+    ));
+
+    let zero_trace = br#"{
+      "resourceSpans": [{
+        "scopeSpans": [{
+          "spans": [{
+            "traceId": "00000000000000000000000000000000",
+            "spanId": "1111111111111111",
+            "startTimeUnixNano": "1",
+            "endTimeUnixNano": "2"
+          }]
+        }]
+      }]
+    }"#;
+    assert!(matches!(
+        normalize(zero_trace),
+        Err(ContractError::Validation(_))
+    ));
+}

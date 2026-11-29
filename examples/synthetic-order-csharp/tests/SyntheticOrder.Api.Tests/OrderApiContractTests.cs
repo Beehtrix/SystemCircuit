@@ -290,6 +290,119 @@ public sealed class OrderApiContractTests
         }
     }
 
+    [Fact]
+    public async Task OtlpJsonExporter_CapturesRealGoldOrderTrace_AndWritesGoldenBundle()
+    {
+        var goldenTracePath = Path.Combine(FindFixturesDir(), "traces", "csharp-order-gold.otlp.json");
+
+        using var exporter = new OtlpJsonActivityExporter();
+        using var factory = CreateFactory(brokenParity: false, inventoryDelayMs: 15, paymentDelayMs: 20);
+        using var client = factory.CreateClient();
+
+        var payload = new CreateOrderRequest(
+            CustomerTier: "gold",
+            Items:
+            [
+                new OrderItem("WIDGET-001", 2, 5000),
+                new OrderItem("GADGET-002", 1, 2000)
+            ]);
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/orders")
+        {
+            Content = JsonContent.Create(payload)
+        };
+        request.Headers.Add(OrderTelemetry.HeaderScenarioId, "order-create-gold");
+
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+
+        var created = await response.Content.ReadFromJsonAsync<OrderResponse>(JsonOptions);
+        Assert.NotNull(created);
+        Assert.Equal(12000, created.SubtotalCents);
+        Assert.Equal(1200, created.DiscountCents);
+        Assert.Equal(10800, created.TotalCents);
+
+        var otlpJson = exporter.ToJson(indented: true);
+        Assert.DoesNotContain("WIDGET-001", otlpJson, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("GADGET-002", otlpJson, StringComparison.OrdinalIgnoreCase);
+
+        var parsed = JsonSerializer.Deserialize<OtlpExportTraceServiceRequest>(otlpJson, JsonOptions);
+        Assert.NotNull(parsed);
+        var resourceSpan = Assert.Single(parsed.ResourceSpans);
+
+        var resourceAttrs = resourceSpan.Resource.Attributes
+            .ToDictionary(a => a.Key, a => a.Value.StringValue, StringComparer.Ordinal);
+        Assert.Equal("synthetic-order", resourceAttrs["service.name"]);
+        Assert.Equal("csharp", resourceAttrs["telemetry.sdk.language"]);
+
+        var scopeSpan = Assert.Single(resourceSpan.ScopeSpans);
+        Assert.Equal(OrderTelemetry.SourceName, scopeSpan.Scope.Name);
+        var spans = scopeSpan.Spans;
+        Assert.Equal(5, spans.Count);
+
+        var traceIds = spans.Select(s => s.TraceId).Distinct(StringComparer.Ordinal).ToList();
+        var traceId = Assert.Single(traceIds);
+        Assert.Equal(32, traceId.Length);
+        Assert.All(traceId, c => Assert.True(Uri.IsHexDigit(c) && !char.IsUpper(c)));
+
+        var spanIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var span in spans)
+        {
+            Assert.Equal(16, span.SpanId.Length);
+            Assert.All(span.SpanId, c => Assert.True(Uri.IsHexDigit(c) && !char.IsUpper(c)));
+            Assert.True(spanIds.Add(span.SpanId), $"Duplicate spanId {span.SpanId}");
+
+            Assert.True(ulong.TryParse(span.StartTimeUnixNano, out var startNs));
+            Assert.True(ulong.TryParse(span.EndTimeUnixNano, out var endNs));
+            Assert.True(startNs > 0);
+            Assert.True(endNs >= startNs, $"Span {span.Name} has negative duration");
+            Assert.Equal(1, span.Status.Code);
+        }
+
+        static string? GetOpId(OtlpSpan s) =>
+            s.Attributes.FirstOrDefault(a => a.Key == OrderTelemetry.OperationIdTag)?.Value.StringValue;
+
+        var byOpId = spans.ToDictionary(s => GetOpId(s) ?? string.Empty, StringComparer.Ordinal);
+        string[] requiredOps =
+        [
+            "order.create",
+            "order.validate",
+            "order.inventory",
+            "order.payment",
+            "order.persist"
+        ];
+        foreach (var op in requiredOps)
+        {
+            Assert.True(byOpId.ContainsKey(op), $"Missing canonical operation span: {op}");
+        }
+
+        var rootSpan = byOpId["order.create"];
+        Assert.Equal(string.Empty, rootSpan.ParentSpanId);
+        Assert.Equal(2, rootSpan.Kind); // SPAN_KIND_SERVER
+        Assert.Equal(
+            "order-create-gold",
+            rootSpan.Attributes.FirstOrDefault(a => a.Key == OrderTelemetry.ScenarioIdTag)?.Value.StringValue);
+        Assert.Equal(
+            "POST",
+            rootSpan.Attributes.FirstOrDefault(a => a.Key == "http.request.method")?.Value.StringValue);
+        Assert.Equal(
+            "201",
+            rootSpan.Attributes.FirstOrDefault(a => a.Key == "http.response.status_code")?.Value.IntValue);
+
+        foreach (var childOp in new[] { "order.validate", "order.inventory", "order.payment", "order.persist" })
+        {
+            Assert.Equal(rootSpan.SpanId, byOpId[childOp].ParentSpanId);
+            Assert.Equal(1, byOpId[childOp].Kind); // SPAN_KIND_INTERNAL
+        }
+
+        exporter.FlushToFile(goldenTracePath);
+        Assert.True(File.Exists(goldenTracePath), $"Expected golden trace at {goldenTracePath}");
+
+        var diskJson = File.ReadAllText(goldenTracePath);
+        using var doc = JsonDocument.Parse(diskJson);
+        Assert.True(doc.RootElement.TryGetProperty("resourceSpans", out _));
+    }
+
     private sealed record ContractFixture(
         [property: JsonPropertyName("health_check")] HealthCheckSpec HealthCheck,
         [property: JsonPropertyName("vectors")] List<GoldenVector> Vectors,
