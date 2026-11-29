@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "run_id": null,
+  "trace_id": "malformed-not-a-valid-snapshot",
+  "clock_quality": "invalid_clock_mode",
+  "nodes": [
+    {
+      "id": "broken_node",
+      "duration_ns": -500
+    }
+  ]
+}

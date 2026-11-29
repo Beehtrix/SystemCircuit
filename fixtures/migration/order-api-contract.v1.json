@@ -1,0 +1,317 @@
+{
+  "schema_version": "1.0.0",
+  "service": "synthetic-order",
+  "description": "Language-neutral HTTP contract and golden test vectors for the paired C# ASP.NET Core and Rust Axum synthetic Order API.",
+  "canonical_fields": {
+    "order_response": [
+      "order_id",
+      "customer_tier",
+      "items",
+      "subtotal_cents",
+      "discount_cents",
+      "total_cents",
+      "status",
+      "inventory_reserved",
+      "payment_authorized"
+    ],
+    "nondeterministic_fields": []
+  },
+  "health_check": {
+    "method": "GET",
+    "path": "/health",
+    "expected_status": 200,
+    "expected_fields": {
+      "status": "ok",
+      "service": "synthetic-order"
+    },
+    "allowed_languages": [
+      "csharp",
+      "rust"
+    ]
+  },
+  "vectors": [
+    {
+      "id": "create_order_standard_tier",
+      "description": "Standard tier receives 0% discount and persists order deterministically.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 2,
+            "unit_price_cents": 1500
+          }
+        ]
+      },
+      "expected_status": 201,
+      "expected_order": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 2,
+            "unit_price_cents": 1500
+          }
+        ],
+        "subtotal_cents": 3000,
+        "discount_cents": 0,
+        "total_cents": 3000,
+        "status": "confirmed",
+        "inventory_reserved": true,
+        "payment_authorized": true
+      },
+      "verify_get_after_create": true
+    },
+    {
+      "id": "create_order_gold_tier",
+      "description": "Gold tier receives 10% discount across multiple line items.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "gold",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 2,
+            "unit_price_cents": 5000
+          },
+          {
+            "sku": "GADGET-002",
+            "quantity": 1,
+            "unit_price_cents": 2000
+          }
+        ]
+      },
+      "expected_status": 201,
+      "expected_order": {
+        "customer_tier": "gold",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 2,
+            "unit_price_cents": 5000
+          },
+          {
+            "sku": "GADGET-002",
+            "quantity": 1,
+            "unit_price_cents": 2000
+          }
+        ],
+        "subtotal_cents": 12000,
+        "discount_cents": 1200,
+        "total_cents": 10800,
+        "status": "confirmed",
+        "inventory_reserved": true,
+        "payment_authorized": true
+      },
+      "verify_get_after_create": true
+    },
+    {
+      "id": "create_order_gold_tier_floor_rounding",
+      "description": "Gold tier discount uses integer floor division (999 * 10 / 100 = 99).",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "gold",
+        "items": [
+          {
+            "sku": "BOLT-009",
+            "quantity": 3,
+            "unit_price_cents": 333
+          }
+        ]
+      },
+      "expected_status": 201,
+      "expected_order": {
+        "customer_tier": "gold",
+        "items": [
+          {
+            "sku": "BOLT-009",
+            "quantity": 3,
+            "unit_price_cents": 333
+          }
+        ],
+        "subtotal_cents": 999,
+        "discount_cents": 99,
+        "total_cents": 900,
+        "status": "confirmed",
+        "inventory_reserved": true,
+        "payment_authorized": true
+      },
+      "verify_get_after_create": false
+    },
+    {
+      "id": "create_order_vip_tier",
+      "description": "VIP tier receives 20% discount.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "vip",
+        "items": [
+          {
+            "sku": "PRO-KIT-100",
+            "quantity": 4,
+            "unit_price_cents": 2500
+          }
+        ]
+      },
+      "expected_status": 201,
+      "expected_order": {
+        "customer_tier": "vip",
+        "items": [
+          {
+            "sku": "PRO-KIT-100",
+            "quantity": 4,
+            "unit_price_cents": 2500
+          }
+        ],
+        "subtotal_cents": 10000,
+        "discount_cents": 2000,
+        "total_cents": 8000,
+        "status": "confirmed",
+        "inventory_reserved": true,
+        "payment_authorized": true
+      },
+      "verify_get_after_create": true
+    },
+    {
+      "id": "create_order_invalid_empty_items",
+      "description": "Empty items array is rejected with 400 Bad Request.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": []
+      },
+      "expected_status": 400,
+      "expected_error_contains": "items"
+    },
+    {
+      "id": "create_order_invalid_zero_quantity",
+      "description": "Zero item quantity is rejected with 400 Bad Request.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 0,
+            "unit_price_cents": 1000
+          }
+        ]
+      },
+      "expected_status": 400,
+      "expected_error_contains": "quantity"
+    },
+    {
+      "id": "create_order_invalid_negative_price",
+      "description": "Negative unit price is rejected with 400 Bad Request.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 1,
+            "unit_price_cents": -500
+          }
+        ]
+      },
+      "expected_status": 400,
+      "expected_error_contains": "unit_price_cents"
+    },
+    {
+      "id": "create_order_invalid_unknown_tier",
+      "description": "Unknown customer tier is rejected with 400 Bad Request.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "platinum",
+        "items": [
+          {
+            "sku": "WIDGET-001",
+            "quantity": 1,
+            "unit_price_cents": 1000
+          }
+        ]
+      },
+      "expected_status": 400,
+      "expected_error_contains": "customer_tier"
+    },
+    {
+      "id": "create_order_invalid_empty_sku",
+      "description": "Blank SKU is rejected with 400 Bad Request.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "",
+            "quantity": 1,
+            "unit_price_cents": 1000
+          }
+        ]
+      },
+      "expected_status": 400,
+      "expected_error_contains": "sku"
+    },
+    {
+      "id": "create_order_out_of_stock",
+      "description": "SKU OUT_OF_STOCK is rejected by parallel inventory check with 409 Conflict.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "OUT_OF_STOCK",
+            "quantity": 1,
+            "unit_price_cents": 1000
+          }
+        ]
+      },
+      "expected_status": 409,
+      "expected_error_contains": "inventory"
+    },
+    {
+      "id": "create_order_payment_limit_exceeded",
+      "description": "Order total above 1,000,000 cents is rejected by parallel payment authorization with 402 Payment Required.",
+      "method": "POST",
+      "path": "/orders",
+      "request_body": {
+        "customer_tier": "standard",
+        "items": [
+          {
+            "sku": "LUXURY-999",
+            "quantity": 2,
+            "unit_price_cents": 600000
+          }
+        ]
+      },
+      "expected_status": 402,
+      "expected_error_contains": "payment"
+    },
+    {
+      "id": "get_order_not_found",
+      "description": "Fetching an unknown order ID returns 404 Not Found.",
+      "method": "GET",
+      "path": "/orders/ord-999999",
+      "expected_status": 404,
+      "expected_error_exact": "order not found"
+    }
+  ],
+  "broken_parity_expectation": {
+    "env_var": "SYNTHETIC_BROKEN_PARITY",
+    "env_value": "1",
+    "description": "When broken_parity mode is enabled, gold tier discount is miscalculated as 5% instead of 10%. Golden parity tests must fail on gold-tier vectors.",
+    "expected_failing_vector_ids": [
+      "create_order_gold_tier",
+      "create_order_gold_tier_floor_rounding"
+    ]
+  }
+}

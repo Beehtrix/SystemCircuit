@@ -1,0 +1,25 @@
+# Target / Build outputs
+/target/
+**/bin/
+**/obj/
+**/TestResults/
+*.rs.bk
+
+# Private evidence and local runs (private by default per SECURITY.md & STATUS.md)
+/runs/
+*.local.json
+.env
+.env.*
+
+# Node / UI
+/ui/node_modules/
+/ui/dist/
+/ui/.vite/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

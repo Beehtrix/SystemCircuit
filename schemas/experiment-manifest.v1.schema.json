@@ -1,0 +1,173 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EvidenceClass": {
+      "description": "Epistemic classification of telemetry, analytical outputs, predictions, and experiments.",
+      "oneOf": [
+        {
+          "description": "Direct telemetry observation from instrumentation or runtime measurements.",
+          "enum": [
+            "OBSERVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Deterministic computation derived from observed inputs.",
+          "enum": [
+            "DERIVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Suspected causal or structural influence not yet experimentally verified.",
+          "enum": [
+            "HYPOTHESIS"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Conditional counterfactual prediction under stated fixed-DAG assumptions.",
+          "enum": [
+            "SIMULATED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Measured result verified by an authorized controlled experiment.",
+          "enum": [
+            "EXPERIMENTAL"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ExperimentLimits": {
+      "description": "Resource, duration, and safety bounds enforced on an experiment run.",
+      "properties": {
+        "allow_external_writes": {
+          "default": false,
+          "description": "Whether external writes are permitted (defaults to `false`; read-only by default).",
+          "type": "boolean"
+        },
+        "max_cpu_millicores": {
+          "description": "Optional CPU cap in millicores.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_duration_secs": {
+          "description": "Maximum wall-clock execution time in seconds before automatic abort.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_error_rate_bps": {
+          "description": "Maximum permitted error rate in basis points (`0..=10_000`) before automatic abort.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_memory_bytes": {
+          "description": "Optional memory cap in bytes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_duration_secs",
+        "max_error_rate_bps"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Governance manifest for a controlled optimization or validation experiment.\n\nSystemCircuit is read-only and denies experiment execution by default: `approved` defaults to `false` and must be explicitly authorized alongside environment, limits, expiration, owner, and rollback plan checks.",
+  "properties": {
+    "action": {
+      "description": "Concrete bounded action to execute (e.g. `\"ab_benchmark_compare\"`).",
+      "type": "string"
+    },
+    "approved": {
+      "default": false,
+      "description": "Explicit approval flag; defaults to `false` (denied by default).",
+      "type": "boolean"
+    },
+    "artifact_hashes": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Map of input/output artifact names to SHA-256 hex digests in deterministic key order.",
+      "type": "object"
+    },
+    "environment": {
+      "description": "Target environment (e.g. `\"local-sandbox\"`, `\"staging-isolated\"`). Production is denied by default.",
+      "type": "string"
+    },
+    "experiment_id": {
+      "description": "Unique experiment identifier.",
+      "type": "string"
+    },
+    "expires_at_utc": {
+      "description": "UTC expiration timestamp in RFC 3339 format (e.g. `\"2026-12-01T00:00:00Z\"`).",
+      "type": "string"
+    },
+    "hypothesis": {
+      "description": "Falsifiable hypothesis and expected effect size being tested.",
+      "type": "string"
+    },
+    "limits": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ExperimentLimits"
+        }
+      ],
+      "description": "Resource, time, and abort thresholds."
+    },
+    "owner": {
+      "description": "Accountable owner approving and supervising the experiment.",
+      "type": "string"
+    },
+    "provenance": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/EvidenceClass"
+        }
+      ],
+      "description": "Epistemic provenance of the manifest/experiment."
+    },
+    "rollback_plan": {
+      "description": "Documented rollback procedure executed on abort or regression.",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Contract schema version (e.g. `\"1.0.0\"`).",
+      "type": "string"
+    },
+    "target": {
+      "description": "Target service, binary, or branch subject to the experiment.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "action",
+    "artifact_hashes",
+    "environment",
+    "experiment_id",
+    "expires_at_utc",
+    "hypothesis",
+    "limits",
+    "owner",
+    "provenance",
+    "rollback_plan",
+    "schema_version",
+    "target"
+  ],
+  "title": "ExperimentManifest",
+  "type": "object"
+}

@@ -1,0 +1,15 @@
+[package]
+name = "systemcircuit-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Temporal execution DAG construction, completeness checks, and clock-skew detection"
+
+[dependencies]
+systemcircuit-contracts = { path = "../contracts" }
+petgraph = { workspace = true }
+
+[lints]
+workspace = true

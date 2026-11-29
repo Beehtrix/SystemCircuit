@@ -1,0 +1,82 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-sequential",
+  "trace_id": "00000000000000000000000000000002",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-sequential",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "step_1",
+      "canonical_operation_id": "pipeline.parse",
+      "service": "worker-api",
+      "kind": "server",
+      "span_id": "0000000000000201",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000015000000,
+      "duration_ns": 15000000,
+      "exclusive_duration_ns": 15000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "pipeline.parse"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "step_2",
+      "canonical_operation_id": "pipeline.validate",
+      "service": "worker-api",
+      "kind": "internal",
+      "span_id": "0000000000000202",
+      "start_utc_ns": 1700000000015000000,
+      "end_utc_ns": 1700000000040000000,
+      "duration_ns": 25000000,
+      "exclusive_duration_ns": 25000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "pipeline.validate"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "step_3",
+      "canonical_operation_id": "pipeline.commit",
+      "service": "worker-api",
+      "kind": "client",
+      "span_id": "0000000000000203",
+      "start_utc_ns": 1700000000040000000,
+      "end_utc_ns": 1700000000050000000,
+      "duration_ns": 10000000,
+      "exclusive_duration_ns": 10000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "pipeline.commit"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "step_1",
+      "target": "step_2",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000202",
+      "confidence": "exact"
+    },
+    {
+      "source": "step_2",
+      "target": "step_3",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000203",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [],
+  "artifact_hashes": {}
+}

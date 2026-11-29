@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-missing-parent",
+  "trace_id": "00000000000000000000000000000008",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-missing-parent",
+  "clock_quality": "synchronized_utc",
+  "completeness": "partial_missing_spans",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "orphan_child",
+      "canonical_operation_id": "inventory.reserve",
+      "service": "inventory-service",
+      "kind": "server",
+      "span_id": "0000000000000802",
+      "start_utc_ns": 1700000000015000000,
+      "end_utc_ns": 1700000000050000000,
+      "duration_ns": 35000000,
+      "exclusive_duration_ns": 35000000,
+      "host": "inventory-host-01",
+      "attributes": {
+        "systemcircuit.operation.id": "inventory.reserve"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [],
+  "warnings": [
+    {
+      "code": "MISSING_PARENT_SPAN",
+      "message": "Span 0000000000000802 references missing parent span 0000000000000801; graph is incomplete.",
+      "node_ids": [
+        "orphan_child"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

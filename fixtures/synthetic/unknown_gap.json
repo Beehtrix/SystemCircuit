@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-unknown-gap",
+  "trace_id": "00000000000000000000000000000007",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-unknown-gap",
+  "clock_quality": "monotonic_local",
+  "completeness": "incomplete_unknown_gap",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "root_start",
+      "canonical_operation_id": "order.ingress",
+      "service": "order-api",
+      "kind": "server",
+      "span_id": "0000000000000701",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000010000000,
+      "duration_ns": 10000000,
+      "exclusive_duration_ns": 10000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.ingress"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "downstream_call",
+      "canonical_operation_id": "order.downstream",
+      "service": "order-api",
+      "kind": "client",
+      "span_id": "0000000000000702",
+      "start_utc_ns": 1700000000060000000,
+      "end_utc_ns": 1700000000080000000,
+      "duration_ns": 20000000,
+      "exclusive_duration_ns": 20000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.downstream"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "root_start",
+      "target": "downstream_call",
+      "edge_type": "inferred",
+      "evidence_ref": "gap:50000000ns",
+      "confidence": "low"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "UNKNOWN_TIME_GAP",
+      "message": "Unobserved 50ms gap between root_start end and downstream_call start; critical-path length is a lower bound only.",
+      "node_ids": [
+        "root_start",
+        "downstream_call"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

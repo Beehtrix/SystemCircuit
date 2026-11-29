@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-retries",
+  "trace_id": "00000000000000000000000000000006",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-retries",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "attempt_1",
+      "canonical_operation_id": "payment.charge",
+      "service": "payment-client",
+      "kind": "client",
+      "span_id": "0000000000000601",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000025000000,
+      "duration_ns": 25000000,
+      "exclusive_duration_ns": 25000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "retry.attempt": "1",
+        "systemcircuit.operation.id": "payment.charge"
+      },
+      "status": "error",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "backoff_wait",
+      "canonical_operation_id": "payment.retry_backoff",
+      "service": "payment-client",
+      "kind": "internal",
+      "span_id": "0000000000000602",
+      "start_utc_ns": 1700000000025000000,
+      "end_utc_ns": 1700000000040000000,
+      "duration_ns": 15000000,
+      "exclusive_duration_ns": 15000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "retry.attempt": "1",
+        "systemcircuit.operation.id": "payment.retry_backoff"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "attempt_2",
+      "canonical_operation_id": "payment.charge",
+      "service": "payment-client",
+      "kind": "client",
+      "span_id": "0000000000000603",
+      "start_utc_ns": 1700000000040000000,
+      "end_utc_ns": 1700000000060000000,
+      "duration_ns": 20000000,
+      "exclusive_duration_ns": 20000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "retry.attempt": "2",
+        "systemcircuit.operation.id": "payment.charge"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "attempt_1",
+      "target": "backoff_wait",
+      "edge_type": "follows_from",
+      "evidence_ref": "retry:attempt-1-failed",
+      "confidence": "exact"
+    },
+    {
+      "source": "backoff_wait",
+      "target": "attempt_2",
+      "edge_type": "follows_from",
+      "evidence_ref": "retry:attempt-2-start",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [],
+  "artifact_hashes": {}
+}

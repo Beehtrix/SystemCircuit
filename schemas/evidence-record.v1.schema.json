@@ -1,0 +1,202 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ArtifactHash": {
+      "description": "Cryptographic digest identifying an immutable input or output artifact.",
+      "properties": {
+        "algorithm": {
+          "description": "Hash algorithm name (currently `\"sha256\"`).",
+          "type": "string"
+        },
+        "value": {
+          "description": "Lowercase hexadecimal digest value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "algorithm",
+        "value"
+      ],
+      "type": "object"
+    },
+    "ConfidenceClass": {
+      "description": "Confidence class associated with an edge, comparison, or evidence record.",
+      "oneOf": [
+        {
+          "description": "Exact deterministic observation or computation.",
+          "enum": [
+            "exact"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "High confidence supported by strong corroborating telemetry.",
+          "enum": [
+            "high"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Moderate confidence with documented caveats.",
+          "enum": [
+            "medium"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Low confidence; treat as advisory or hypothesis only.",
+          "enum": [
+            "low"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Confidence cannot be determined from available evidence.",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "EvidenceClass": {
+      "description": "Epistemic classification of telemetry, analytical outputs, predictions, and experiments.",
+      "oneOf": [
+        {
+          "description": "Direct telemetry observation from instrumentation or runtime measurements.",
+          "enum": [
+            "OBSERVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Deterministic computation derived from observed inputs.",
+          "enum": [
+            "DERIVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Suspected causal or structural influence not yet experimentally verified.",
+          "enum": [
+            "HYPOTHESIS"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Conditional counterfactual prediction under stated fixed-DAG assumptions.",
+          "enum": [
+            "SIMULATED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Measured result verified by an authorized controlled experiment.",
+          "enum": [
+            "EXPERIMENTAL"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "Immutable, provenance-bearing evidence record backing an analytical or experimental claim.",
+  "properties": {
+    "algorithm_version": {
+      "description": "Version of the algorithm or harness that produced this record.",
+      "type": "string"
+    },
+    "claim": {
+      "description": "Concise statement of the observed, derived, simulated, or experimental claim.",
+      "type": "string"
+    },
+    "confidence": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ConfidenceClass"
+        }
+      ],
+      "description": "Confidence class associated with the claim."
+    },
+    "coverage_bps": {
+      "description": "Optional telemetry coverage expressed in basis points (`0..=10_000`).",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "created_at_utc_ns": {
+      "description": "Creation timestamp in UTC nanoseconds.",
+      "format": "int64",
+      "type": "integer"
+    },
+    "evidence_class": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/EvidenceClass"
+        }
+      ],
+      "description": "Epistemic classification of the claim."
+    },
+    "evidence_id": {
+      "description": "Unique identifier for this evidence record.",
+      "type": "string"
+    },
+    "limitations": {
+      "description": "Explicit limitations, caveats, and non-goals for this claim.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "metadata": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Additional sanitized metadata in deterministic key order.",
+      "type": "object"
+    },
+    "schema_version": {
+      "description": "Contract schema version (e.g. `\"1.0.0\"`).",
+      "type": "string"
+    },
+    "source_hash": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ArtifactHash"
+        }
+      ],
+      "description": "Cryptographic digest of the source artifact."
+    },
+    "source_ref": {
+      "description": "Reference to the source artifact or telemetry bundle.",
+      "type": "string"
+    },
+    "uncertainty_ns": {
+      "description": "Optional timing uncertainty bound in nanoseconds.",
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "algorithm_version",
+    "claim",
+    "confidence",
+    "created_at_utc_ns",
+    "evidence_class",
+    "evidence_id",
+    "limitations",
+    "metadata",
+    "schema_version",
+    "source_hash",
+    "source_ref"
+  ],
+  "title": "EvidenceRecord",
+  "type": "object"
+}

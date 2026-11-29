@@ -1,0 +1,85 @@
+{
+  "schema_version": "1.0.0",
+  "service": "synthetic-order",
+  "description": "Canonical operation ID mapping between C# ASP.NET Core ActivitySource spans and Rust Axum tracing spans, including 1:1 and 1:N examples.",
+  "attribute_key": "systemcircuit.operation.id",
+  "baseline": {
+    "language": "csharp",
+    "instrumentation": "System.Diagnostics.ActivitySource",
+    "source_name": "SystemCircuit.SyntheticOrder"
+  },
+  "candidate": {
+    "language": "rust",
+    "instrumentation": "tracing",
+    "target_prefix": "synthetic_order_rust"
+  },
+  "mappings": [
+    {
+      "operation_id": "order.create",
+      "cardinality": "1:1",
+      "description": "Top-level order creation orchestration boundary.",
+      "csharp_spans": [
+        "Order.Create"
+      ],
+      "rust_spans": [
+        "order.create"
+      ]
+    },
+    {
+      "operation_id": "order.validate",
+      "cardinality": "1:1",
+      "description": "Request validation and deterministic pricing calculation.",
+      "csharp_spans": [
+        "Order.Validate"
+      ],
+      "rust_spans": [
+        "order.validate"
+      ]
+    },
+    {
+      "operation_id": "order.inventory",
+      "cardinality": "1:1",
+      "description": "Parallel inventory availability check and reservation.",
+      "csharp_spans": [
+        "Inventory.Check"
+      ],
+      "rust_spans": [
+        "inventory.check"
+      ]
+    },
+    {
+      "operation_id": "order.payment",
+      "cardinality": "1:N",
+      "description": "Parallel payment authorization; Rust decomposes authorization into an outer span and a dedicated limit-check child span under the same canonical operation ID.",
+      "csharp_spans": [
+        "Payment.Authorize"
+      ],
+      "rust_spans": [
+        "payment.authorize",
+        "payment.limit_check"
+      ]
+    },
+    {
+      "operation_id": "order.persist",
+      "cardinality": "1:1",
+      "description": "Deterministic in-memory order store persistence.",
+      "csharp_spans": [
+        "Order.Persist"
+      ],
+      "rust_spans": [
+        "order.persist"
+      ]
+    },
+    {
+      "operation_id": "order.get",
+      "cardinality": "1:1",
+      "description": "Order lookup by ID from the deterministic in-memory store.",
+      "csharp_spans": [
+        "Order.Get"
+      ],
+      "rust_spans": [
+        "order.get"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-multiple-roots",
+  "trace_id": "00000000000000000000000000000012",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-multiple-roots",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "root_alpha",
+      "canonical_operation_id": "batch.alpha",
+      "service": "batch-api",
+      "kind": "server",
+      "span_id": "0000000000001201",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000040000000,
+      "duration_ns": 40000000,
+      "exclusive_duration_ns": 40000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "batch.alpha"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "root_beta",
+      "canonical_operation_id": "batch.beta",
+      "service": "batch-api",
+      "kind": "server",
+      "span_id": "0000000000001202",
+      "start_utc_ns": 1700000000005000000,
+      "end_utc_ns": 1700000000035000000,
+      "duration_ns": 30000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "batch.beta"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [],
+  "warnings": [
+    {
+      "code": "MULTIPLE_ROOTS",
+      "message": "Trace contains multiple independent root spans; outcome selection must identify the target root explicitly.",
+      "node_ids": [
+        "root_alpha",
+        "root_beta"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

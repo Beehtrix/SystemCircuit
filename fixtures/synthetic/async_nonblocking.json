@@ -1,0 +1,83 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-async-nonblocking",
+  "trace_id": "00000000000000000000000000000005",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-async-nonblocking",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "request_handler",
+      "canonical_operation_id": "order.accept",
+      "service": "order-api",
+      "kind": "server",
+      "span_id": "0000000000000501",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000030000000,
+      "duration_ns": 30000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.accept"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "response_send",
+      "canonical_operation_id": "order.respond",
+      "service": "order-api",
+      "kind": "internal",
+      "span_id": "0000000000000502",
+      "start_utc_ns": 1700000000030000000,
+      "end_utc_ns": 1700000000040000000,
+      "duration_ns": 10000000,
+      "exclusive_duration_ns": 10000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.respond"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "audit_worker",
+      "canonical_operation_id": "audit.persist_async",
+      "service": "audit-worker",
+      "kind": "consumer",
+      "span_id": "0000000000000503",
+      "start_utc_ns": 1700000000010000000,
+      "end_utc_ns": 1700000000090000000,
+      "duration_ns": 80000000,
+      "exclusive_duration_ns": 80000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "messaging.system": "inproc-queue",
+        "systemcircuit.operation.id": "audit.persist_async"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "request_handler",
+      "target": "response_send",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000502",
+      "confidence": "exact"
+    },
+    {
+      "source": "request_handler",
+      "target": "audit_worker",
+      "edge_type": "message",
+      "evidence_ref": "queue:audit:msg-1",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [],
+  "artifact_hashes": {}
+}

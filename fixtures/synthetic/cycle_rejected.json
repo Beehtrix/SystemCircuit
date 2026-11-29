@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-cycle-rejected",
+  "trace_id": "00000000000000000000000000000011",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-cycle-rejected",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "node_a",
+      "canonical_operation_id": "cycle.a",
+      "service": "service-a",
+      "kind": "internal",
+      "span_id": "0000000000001101",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000020000000,
+      "duration_ns": 20000000,
+      "exclusive_duration_ns": 20000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "cycle.a"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "node_b",
+      "canonical_operation_id": "cycle.b",
+      "service": "service-b",
+      "kind": "internal",
+      "span_id": "0000000000001102",
+      "start_utc_ns": 1700000000020000000,
+      "end_utc_ns": 1700000000045000000,
+      "duration_ns": 25000000,
+      "exclusive_duration_ns": 25000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "cycle.b"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "node_a",
+      "target": "node_b",
+      "edge_type": "follows_from",
+      "evidence_ref": "synthetic:cycle:1",
+      "confidence": "exact"
+    },
+    {
+      "source": "node_b",
+      "target": "node_a",
+      "edge_type": "follows_from",
+      "evidence_ref": "synthetic:cycle:2",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "CYCLE_DETECTED",
+      "message": "Directed cycle node_a -> node_b -> node_a must be rejected by the outcome DAG critical-path solver.",
+      "node_ids": [
+        "node_a",
+        "node_b"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

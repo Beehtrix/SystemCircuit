@@ -1,0 +1,115 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-worked-example",
+  "trace_id": "00000000000000000000000000000001",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-worked-example",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "root_setup",
+      "canonical_operation_id": "order.setup",
+      "service": "order-api",
+      "kind": "server",
+      "span_id": "0000000000000101",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000010000000,
+      "duration_ns": 10000000,
+      "exclusive_duration_ns": 10000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "http.request.method": "POST",
+        "http.route": "/orders",
+        "systemcircuit.operation.id": "order.setup"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "branch_a",
+      "canonical_operation_id": "order.inventory",
+      "service": "inventory-service",
+      "kind": "client",
+      "span_id": "0000000000000102",
+      "start_utc_ns": 1700000000010000000,
+      "end_utc_ns": 1700000000080000000,
+      "duration_ns": 70000000,
+      "exclusive_duration_ns": 70000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.inventory"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "branch_b",
+      "canonical_operation_id": "order.payment",
+      "service": "payment-service",
+      "kind": "client",
+      "span_id": "0000000000000103",
+      "start_utc_ns": 1700000000010000000,
+      "end_utc_ns": 1700000000050000000,
+      "duration_ns": 40000000,
+      "exclusive_duration_ns": 40000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.payment"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "root_join_final",
+      "canonical_operation_id": "order.finalize",
+      "service": "order-api",
+      "kind": "internal",
+      "span_id": "0000000000000104",
+      "start_utc_ns": 1700000000080000000,
+      "end_utc_ns": 1700000000100000000,
+      "duration_ns": 20000000,
+      "exclusive_duration_ns": 20000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.finalize"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "root_setup",
+      "target": "branch_a",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000102",
+      "confidence": "exact"
+    },
+    {
+      "source": "root_setup",
+      "target": "branch_b",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000103",
+      "confidence": "exact"
+    },
+    {
+      "source": "branch_a",
+      "target": "root_join_final",
+      "edge_type": "awaits",
+      "evidence_ref": "join:order.finalize:branch_a",
+      "confidence": "exact"
+    },
+    {
+      "source": "branch_b",
+      "target": "root_join_final",
+      "edge_type": "awaits",
+      "evidence_ref": "join:order.finalize:branch_b",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [],
+  "artifact_hashes": {}
+}

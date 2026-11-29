@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-clock-skew",
+  "trace_id": "00000000000000000000000000000009",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-clock-skew",
+  "clock_quality": "unsynchronized_skew_suspected",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "frontend",
+      "canonical_operation_id": "gateway.route",
+      "service": "gateway-api",
+      "kind": "server",
+      "span_id": "0000000000000901",
+      "start_utc_ns": 1700000000010000000,
+      "end_utc_ns": 1700000000060000000,
+      "duration_ns": 50000000,
+      "exclusive_duration_ns": 20000000,
+      "host": "host-a",
+      "attributes": {
+        "systemcircuit.operation.id": "gateway.route"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "backend",
+      "canonical_operation_id": "pricing.quote",
+      "service": "pricing-service",
+      "kind": "server",
+      "span_id": "0000000000000902",
+      "start_utc_ns": 1700000000005000000,
+      "end_utc_ns": 1700000000035000000,
+      "duration_ns": 30000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "host-b",
+      "attributes": {
+        "systemcircuit.operation.id": "pricing.quote"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "frontend",
+      "target": "backend",
+      "edge_type": "follows_from",
+      "evidence_ref": "rpc:pricing.quote",
+      "confidence": "medium"
+    }
+  ],
+  "warnings": [
+    {
+      "code": "CLOCK_SKEW_DETECTED",
+      "message": "Child span backend on host-b starts 5ms before parent frontend on host-a; cross-host clock skew suspected.",
+      "node_ids": [
+        "frontend",
+        "backend"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

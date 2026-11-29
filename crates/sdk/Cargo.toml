@@ -1,0 +1,13 @@
+[package]
+name = "systemcircuit-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Optional Rust OpenTelemetry/tracing canonical operation ID annotation helpers"
+
+[dependencies]
+
+[lints]
+workspace = true

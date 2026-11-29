@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-sampled-trace",
+  "trace_id": "00000000000000000000000000000013",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-sampled-trace",
+  "clock_quality": "monotonic_local",
+  "completeness": "sampled",
+  "sampling_policy": "parentbased_traceidratio_0.1",
+  "nodes": [
+    {
+      "id": "sampled_root",
+      "canonical_operation_id": "catalog.list",
+      "service": "catalog-api",
+      "kind": "server",
+      "span_id": "0000000000001301",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000022000000,
+      "duration_ns": 22000000,
+      "exclusive_duration_ns": 22000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "http.request.method": "GET",
+        "http.route": "/catalog",
+        "systemcircuit.operation.id": "catalog.list"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [],
+  "warnings": [
+    {
+      "code": "SAMPLED_TRACE_BIAS",
+      "message": "Trace captured under sampling policy parentbased_traceidratio_0.1; population estimates must disclose sampling bias.",
+      "node_ids": [
+        "sampled_root"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

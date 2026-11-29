@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-duplicate-spans",
+  "trace_id": "00000000000000000000000000000010",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-duplicate-spans",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "dup_node_1",
+      "canonical_operation_id": "order.create",
+      "service": "order-api",
+      "kind": "server",
+      "span_id": "0000000000001001",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000030000000,
+      "duration_ns": 30000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.create"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "dup_node_2",
+      "canonical_operation_id": "order.create",
+      "service": "order-api",
+      "kind": "server",
+      "span_id": "0000000000001001",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000030000000,
+      "duration_ns": 30000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.create"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [],
+  "warnings": [
+    {
+      "code": "DUPLICATE_SPAN_ID",
+      "message": "Duplicate span_id 0000000000001001 observed in trace; deterministic deduplication or rejection required.",
+      "node_ids": [
+        "dup_node_1",
+        "dup_node_2"
+      ]
+    }
+  ],
+  "artifact_hashes": {}
+}

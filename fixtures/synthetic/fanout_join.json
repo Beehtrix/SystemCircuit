@@ -1,0 +1,144 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-fanout-join",
+  "trace_id": "00000000000000000000000000000004",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-fanout-join",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "dispatch",
+      "canonical_operation_id": "search.dispatch",
+      "service": "search-gateway",
+      "kind": "server",
+      "span_id": "0000000000000401",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000005000000,
+      "duration_ns": 5000000,
+      "exclusive_duration_ns": 5000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "search.dispatch"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "worker_1",
+      "canonical_operation_id": "search.shard_1",
+      "service": "search-shard",
+      "kind": "client",
+      "span_id": "0000000000000402",
+      "start_utc_ns": 1700000000005000000,
+      "end_utc_ns": 1700000000035000000,
+      "duration_ns": 30000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "search.shard_1"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "worker_2",
+      "canonical_operation_id": "search.shard_2",
+      "service": "search-shard",
+      "kind": "client",
+      "span_id": "0000000000000403",
+      "start_utc_ns": 1700000000005000000,
+      "end_utc_ns": 1700000000060000000,
+      "duration_ns": 55000000,
+      "exclusive_duration_ns": 55000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "search.shard_2"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "worker_3",
+      "canonical_operation_id": "search.shard_3",
+      "service": "search-shard",
+      "kind": "client",
+      "span_id": "0000000000000404",
+      "start_utc_ns": 1700000000005000000,
+      "end_utc_ns": 1700000000025000000,
+      "duration_ns": 20000000,
+      "exclusive_duration_ns": 20000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "search.shard_3"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "aggregate",
+      "canonical_operation_id": "search.aggregate",
+      "service": "search-gateway",
+      "kind": "internal",
+      "span_id": "0000000000000405",
+      "start_utc_ns": 1700000000060000000,
+      "end_utc_ns": 1700000000070000000,
+      "duration_ns": 10000000,
+      "exclusive_duration_ns": 10000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "search.aggregate"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "dispatch",
+      "target": "worker_1",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000402",
+      "confidence": "exact"
+    },
+    {
+      "source": "dispatch",
+      "target": "worker_2",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000403",
+      "confidence": "exact"
+    },
+    {
+      "source": "dispatch",
+      "target": "worker_3",
+      "edge_type": "follows_from",
+      "evidence_ref": "otel:span:0000000000000404",
+      "confidence": "exact"
+    },
+    {
+      "source": "worker_1",
+      "target": "aggregate",
+      "edge_type": "awaits",
+      "evidence_ref": "join:search.aggregate:worker_1",
+      "confidence": "exact"
+    },
+    {
+      "source": "worker_2",
+      "target": "aggregate",
+      "edge_type": "awaits",
+      "evidence_ref": "join:search.aggregate:worker_2",
+      "confidence": "exact"
+    },
+    {
+      "source": "worker_3",
+      "target": "aggregate",
+      "edge_type": "awaits",
+      "evidence_ref": "join:search.aggregate:worker_3",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [],
+  "artifact_hashes": {}
+}

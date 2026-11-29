@@ -1,0 +1,488 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ClockQuality": {
+      "description": "Clock synchronization quality of timestamps recorded in a [`GraphSnapshot`].",
+      "oneOf": [
+        {
+          "description": "Timestamps originate from a single local monotonic clock domain.",
+          "enum": [
+            "monotonic_local"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Timestamps originate from synchronized UTC clocks across hosts.",
+          "enum": [
+            "synchronized_utc"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Clock skew between spans or hosts is suspected or detected.",
+          "enum": [
+            "unsynchronized_skew_suspected"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Clock synchronization properties are unknown.",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "CompletenessStatus": {
+      "description": "Completeness status of the captured execution graph.",
+      "oneOf": [
+        {
+          "description": "All expected spans and dependency edges are present without detected gaps.",
+          "enum": [
+            "complete"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "One or more spans are missing (for example, dangling parent references).",
+          "enum": [
+            "partial_missing_spans"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Trace was collected under a head/tail sampling policy; population estimates may be biased.",
+          "enum": [
+            "sampled"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Unexplained wall-clock gaps or unknown waiting intervals exist in the graph.",
+          "enum": [
+            "incomplete_unknown_gap"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ConfidenceClass": {
+      "description": "Confidence class associated with an edge, comparison, or evidence record.",
+      "oneOf": [
+        {
+          "description": "Exact deterministic observation or computation.",
+          "enum": [
+            "exact"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "High confidence supported by strong corroborating telemetry.",
+          "enum": [
+            "high"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Moderate confidence with documented caveats.",
+          "enum": [
+            "medium"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Low confidence; treat as advisory or hypothesis only.",
+          "enum": [
+            "low"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Confidence cannot be determined from available evidence.",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "EdgeType": {
+      "description": "Semantic relationship between two nodes in an execution graph.",
+      "oneOf": [
+        {
+          "description": "Hierarchical span containment; does not by itself establish happens-before ordering.",
+          "enum": [
+            "parent_of"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Explicit causal/sequential happens-before relationship.",
+          "enum": [
+            "follows_from"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Explicit blocking wait/join dependency where target blocks on source completion.",
+          "enum": [
+            "awaits"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Asynchronous producer-to-consumer message delivery edge.",
+          "enum": [
+            "message"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Shared resource contention or external resource dependency.",
+          "enum": [
+            "resource_dependency"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Heuristically inferred relationship; must carry lower confidence and explicit provenance.",
+          "enum": [
+            "inferred"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "EvidenceClass": {
+      "description": "Epistemic classification of telemetry, analytical outputs, predictions, and experiments.",
+      "oneOf": [
+        {
+          "description": "Direct telemetry observation from instrumentation or runtime measurements.",
+          "enum": [
+            "OBSERVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Deterministic computation derived from observed inputs.",
+          "enum": [
+            "DERIVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Suspected causal or structural influence not yet experimentally verified.",
+          "enum": [
+            "HYPOTHESIS"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Conditional counterfactual prediction under stated fixed-DAG assumptions.",
+          "enum": [
+            "SIMULATED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Measured result verified by an authorized controlled experiment.",
+          "enum": [
+            "EXPERIMENTAL"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "GraphEdge": {
+      "description": "Directed edge between two [`GraphNode`] entries in a [`GraphSnapshot`].",
+      "properties": {
+        "confidence": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ConfidenceClass"
+            }
+          ],
+          "description": "Confidence class of the edge."
+        },
+        "edge_type": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EdgeType"
+            }
+          ],
+          "description": "Semantic type of the edge."
+        },
+        "evidence_ref": {
+          "description": "Optional reference to supporting evidence or telemetry link.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "description": "Source node ID.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Target node ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "confidence",
+        "edge_type",
+        "source",
+        "target"
+      ],
+      "type": "object"
+    },
+    "GraphNode": {
+      "description": "A single activity or span segment node within a [`GraphSnapshot`].",
+      "properties": {
+        "attributes": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Sanitized allowlisted key-value attributes in deterministic key order.",
+          "type": "object"
+        },
+        "canonical_operation_id": {
+          "description": "Optional language-neutral canonical operation identifier (e.g. `\"order.inventory\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ns": {
+          "description": "Inclusive wall duration in nanoseconds (`end_utc_ns - start_utc_ns`).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "end_utc_ns": {
+          "description": "Inclusive end timestamp in UTC nanoseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "exclusive_duration_ns": {
+          "description": "Optional exclusive duration in nanoseconds after subtracting contained child union intervals.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "host": {
+          "description": "Optional host or instance identifier.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "Stable node identifier within the snapshot.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "Span or activity kind (e.g. `\"server\"`, `\"client\"`, `\"internal\"`, `\"producer\"`, `\"consumer\"`).",
+          "type": "string"
+        },
+        "provenance": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/EvidenceClass"
+            }
+          ],
+          "description": "Epistemic provenance of this node."
+        },
+        "service": {
+          "description": "Logical service name emitting the span.",
+          "type": "string"
+        },
+        "span_id": {
+          "description": "Raw telemetry span identifier.",
+          "type": "string"
+        },
+        "start_utc_ns": {
+          "description": "Inclusive start timestamp in UTC nanoseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/NodeStatus"
+            }
+          ],
+          "description": "Execution status of the node."
+        }
+      },
+      "required": [
+        "attributes",
+        "duration_ns",
+        "end_utc_ns",
+        "id",
+        "kind",
+        "provenance",
+        "service",
+        "span_id",
+        "start_utc_ns",
+        "status"
+      ],
+      "type": "object"
+    },
+    "GraphWarning": {
+      "description": "Structured warning emitted during ingestion, graph construction, analysis, or simulation.",
+      "properties": {
+        "code": {
+          "description": "Stable machine-readable warning code (e.g. `\"CLOCK_SKEW_DETECTED\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable explanation of the warning.",
+          "type": "string"
+        },
+        "node_ids": {
+          "description": "Node IDs affected by this warning.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "node_ids"
+      ],
+      "type": "object"
+    },
+    "NodeStatus": {
+      "description": "Execution outcome status of a graph node or request outcome.",
+      "oneOf": [
+        {
+          "description": "Operation completed successfully.",
+          "enum": [
+            "ok"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Operation failed with an error or timeout.",
+          "enum": [
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Instrumentation did not explicitly set a status.",
+          "enum": [
+            "unset"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Status could not be determined.",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "description": "Versioned, immutable execution graph snapshot for a single trace within a run.",
+  "properties": {
+    "artifact_hashes": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Map of artifact names to SHA-256 hex digests in deterministic key order.",
+      "type": "object"
+    },
+    "clock_quality": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ClockQuality"
+        }
+      ],
+      "description": "Clock synchronization quality of node timestamps."
+    },
+    "completeness": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/CompletenessStatus"
+        }
+      ],
+      "description": "Completeness status of the captured graph."
+    },
+    "edges": {
+      "description": "Directed edges between nodes.",
+      "items": {
+        "$ref": "#/definitions/GraphEdge"
+      },
+      "type": "array"
+    },
+    "instrumentation_version": {
+      "description": "Instrumentation or SDK version that emitted the telemetry.",
+      "type": "string"
+    },
+    "nodes": {
+      "description": "Nodes in the execution graph.",
+      "items": {
+        "$ref": "#/definitions/GraphNode"
+      },
+      "type": "array"
+    },
+    "run_id": {
+      "description": "Run identifier grouping traces, profiles, and evidence.",
+      "type": "string"
+    },
+    "sampling_policy": {
+      "description": "Sampling policy active during capture (e.g. `\"always_on\"`, `\"parentbased_traceidratio_0.1\"`).",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Contract schema version (e.g. `\"1.0.0\"`).",
+      "type": "string"
+    },
+    "source_revision": {
+      "description": "Source control revision (e.g. Git commit SHA) of the observed build.",
+      "type": "string"
+    },
+    "trace_id": {
+      "description": "Trace identifier represented by this snapshot.",
+      "type": "string"
+    },
+    "warnings": {
+      "description": "Non-fatal diagnostics and integrity warnings.",
+      "items": {
+        "$ref": "#/definitions/GraphWarning"
+      },
+      "type": "array"
+    },
+    "workload_id": {
+      "description": "Workload identifier under which this trace was captured.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "artifact_hashes",
+    "clock_quality",
+    "completeness",
+    "edges",
+    "instrumentation_version",
+    "nodes",
+    "run_id",
+    "sampling_policy",
+    "schema_version",
+    "source_revision",
+    "trace_id",
+    "warnings",
+    "workload_id"
+  ],
+  "title": "GraphSnapshot",
+  "type": "object"
+}

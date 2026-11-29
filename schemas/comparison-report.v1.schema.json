@@ -1,0 +1,515 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ComparisonNodeStatus": {
+      "description": "Matching status of an operation between baseline and candidate runs.",
+      "oneOf": [
+        {
+          "description": "Present in both baseline and candidate runs.",
+          "enum": [
+            "matched"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Present only in the baseline run (removed or renamed without mapping).",
+          "enum": [
+            "baseline_only"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Present only in the candidate run (newly introduced or unmapped).",
+          "enum": [
+            "candidate_only"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Could not be reliably aligned.",
+          "enum": [
+            "unmatched"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "CompletenessStatus": {
+      "description": "Completeness status of the captured execution graph.",
+      "oneOf": [
+        {
+          "description": "All expected spans and dependency edges are present without detected gaps.",
+          "enum": [
+            "complete"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "One or more spans are missing (for example, dangling parent references).",
+          "enum": [
+            "partial_missing_spans"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Trace was collected under a head/tail sampling policy; population estimates may be biased.",
+          "enum": [
+            "sampled"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Unexplained wall-clock gaps or unknown waiting intervals exist in the graph.",
+          "enum": [
+            "incomplete_unknown_gap"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "ConfidenceClass": {
+      "description": "Confidence class associated with an edge, comparison, or evidence record.",
+      "oneOf": [
+        {
+          "description": "Exact deterministic observation or computation.",
+          "enum": [
+            "exact"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "High confidence supported by strong corroborating telemetry.",
+          "enum": [
+            "high"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Moderate confidence with documented caveats.",
+          "enum": [
+            "medium"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Low confidence; treat as advisory or hypothesis only.",
+          "enum": [
+            "low"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Confidence cannot be determined from available evidence.",
+          "enum": [
+            "unknown"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "EvidenceClass": {
+      "description": "Epistemic classification of telemetry, analytical outputs, predictions, and experiments.",
+      "oneOf": [
+        {
+          "description": "Direct telemetry observation from instrumentation or runtime measurements.",
+          "enum": [
+            "OBSERVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Deterministic computation derived from observed inputs.",
+          "enum": [
+            "DERIVED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Suspected causal or structural influence not yet experimentally verified.",
+          "enum": [
+            "HYPOTHESIS"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Conditional counterfactual prediction under stated fixed-DAG assumptions.",
+          "enum": [
+            "SIMULATED"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Measured result verified by an authorized controlled experiment.",
+          "enum": [
+            "EXPERIMENTAL"
+          ],
+          "type": "string"
+        }
+      ]
+    },
+    "GraphWarning": {
+      "description": "Structured warning emitted during ingestion, graph construction, analysis, or simulation.",
+      "properties": {
+        "code": {
+          "description": "Stable machine-readable warning code (e.g. `\"CLOCK_SKEW_DETECTED\"`).",
+          "type": "string"
+        },
+        "message": {
+          "description": "Human-readable explanation of the warning.",
+          "type": "string"
+        },
+        "node_ids": {
+          "description": "Node IDs affected by this warning.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "node_ids"
+      ],
+      "type": "object"
+    },
+    "LatencyDistributionNs": {
+      "description": "Summary distribution of integer nanosecond latencies for a matched sample set.",
+      "properties": {
+        "max_ns": {
+          "description": "Maximum observed latency in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "min_ns": {
+          "description": "Minimum observed latency in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "p50_ns": {
+          "description": "50th percentile (median) latency in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "p95_ns": {
+          "description": "95th percentile latency in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "p99_ns": {
+          "description": "99th percentile latency in nanoseconds.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "sample_count": {
+          "description": "Number of observations in the distribution.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_ns",
+        "min_ns",
+        "p50_ns",
+        "p95_ns",
+        "p99_ns",
+        "sample_count"
+      ],
+      "type": "object"
+    },
+    "OperationComparison": {
+      "description": "Per-operation comparison between baseline and candidate runs.",
+      "properties": {
+        "baseline_critical_path_ns": {
+          "description": "Representative critical-path contribution in nanoseconds for the baseline run.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "baseline_exclusive_ns": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LatencyDistributionNs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exclusive latency distribution in the baseline run, if present."
+        },
+        "candidate_critical_path_ns": {
+          "description": "Representative critical-path contribution in nanoseconds for the candidate run.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "candidate_exclusive_ns": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LatencyDistributionNs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exclusive latency distribution in the candidate run, if present."
+        },
+        "canonical_operation_id": {
+          "description": "Canonical operation identifier.",
+          "type": "string"
+        },
+        "confidence": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ConfidenceClass"
+            }
+          ],
+          "description": "Confidence class of the comparison."
+        },
+        "delta_p50_ns": {
+          "description": "Signed p50 delta (`candidate - baseline`) in nanoseconds; negative indicates faster candidate.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delta_p95_ns": {
+          "description": "Signed p95 delta (`candidate - baseline`) in nanoseconds; negative indicates faster candidate.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ComparisonNodeStatus"
+            }
+          ],
+          "description": "Alignment status of this operation."
+        }
+      },
+      "required": [
+        "canonical_operation_id",
+        "confidence",
+        "status"
+      ],
+      "type": "object"
+    },
+    "OperationMapping": {
+      "description": "Mapping between a language-neutral canonical operation ID and baseline/candidate span names.\n\nSupports one-to-many mappings, renamed operations, and removed operations across migrations.",
+      "properties": {
+        "baseline_span_names": {
+          "description": "Span names or node identifiers in the baseline implementation (e.g. C#).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "candidate_span_names": {
+          "description": "Span names or node identifiers in the candidate implementation (e.g. Rust).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "canonical_operation_id": {
+          "description": "Language-neutral canonical operation identifier (e.g. `\"order.inventory\"`).",
+          "type": "string"
+        },
+        "mapping_notes": {
+          "description": "Optional notes explaining structural or semantic mapping differences.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "baseline_span_names",
+        "candidate_span_names",
+        "canonical_operation_id"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Versioned comparison report pairing baseline and candidate runs by scenario and workload.",
+  "properties": {
+    "all_outcomes_baseline": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LatencyDistributionNs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "End-to-end latency distribution across all outcomes including errors/timeouts (baseline)."
+    },
+    "all_outcomes_candidate": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LatencyDistributionNs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "End-to-end latency distribution across all outcomes including errors/timeouts (candidate)."
+    },
+    "artifact_hashes": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "description": "Map of input/output artifact names to SHA-256 hex digests in deterministic key order.",
+      "type": "object"
+    },
+    "baseline_revision": {
+      "description": "Source control revision of the baseline build.",
+      "type": "string"
+    },
+    "baseline_run_id": {
+      "description": "Baseline run identifier (e.g. C# reference build).",
+      "type": "string"
+    },
+    "candidate_revision": {
+      "description": "Source control revision of the candidate build.",
+      "type": "string"
+    },
+    "candidate_run_id": {
+      "description": "Candidate run identifier (e.g. Rust port or optimized build).",
+      "type": "string"
+    },
+    "completeness": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/CompletenessStatus"
+        }
+      ],
+      "description": "Overall completeness status of the underlying graphs."
+    },
+    "evidence_refs": {
+      "description": "References to supporting [`crate::EvidenceRecord`] entries.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "mappings": {
+      "description": "Operation mappings applied during alignment.",
+      "items": {
+        "$ref": "#/definitions/OperationMapping"
+      },
+      "type": "array"
+    },
+    "matched_success_baseline": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LatencyDistributionNs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "End-to-end latency distribution for matched successful requests (baseline)."
+    },
+    "matched_success_candidate": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/LatencyDistributionNs"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "End-to-end latency distribution for matched successful requests (candidate)."
+    },
+    "operation_comparisons": {
+      "description": "Per-operation comparison results.",
+      "items": {
+        "$ref": "#/definitions/OperationComparison"
+      },
+      "type": "array"
+    },
+    "provenance": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/EvidenceClass"
+        }
+      ],
+      "description": "Epistemic provenance of the comparison report."
+    },
+    "report_id": {
+      "description": "Unique identifier for this comparison report.",
+      "type": "string"
+    },
+    "scenario_id": {
+      "description": "Scenario identifier paired across baseline and candidate runs.",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Contract schema version (e.g. `\"1.0.0\"`).",
+      "type": "string"
+    },
+    "unmatched_baseline_operations": {
+      "description": "Baseline operations that could not be matched to candidate operations.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "unmatched_candidate_operations": {
+      "description": "Candidate operations that could not be matched to baseline operations.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "warnings": {
+      "description": "Warnings emitted during alignment or comparison.",
+      "items": {
+        "$ref": "#/definitions/GraphWarning"
+      },
+      "type": "array"
+    },
+    "workload_id": {
+      "description": "Workload identifier shared by both runs.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "artifact_hashes",
+    "baseline_revision",
+    "baseline_run_id",
+    "candidate_revision",
+    "candidate_run_id",
+    "completeness",
+    "evidence_refs",
+    "mappings",
+    "operation_comparisons",
+    "provenance",
+    "report_id",
+    "scenario_id",
+    "schema_version",
+    "unmatched_baseline_operations",
+    "unmatched_candidate_operations",
+    "warnings",
+    "workload_id"
+  ],
+  "title": "ComparisonReport",
+  "type": "object"
+}

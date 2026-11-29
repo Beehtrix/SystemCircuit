@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0.0",
+  "run_id": "run-synthetic-nested",
+  "trace_id": "00000000000000000000000000000003",
+  "source_revision": "0000000000000000000000000000000000000001",
+  "instrumentation_version": "systemcircuit-synthetic/1.0.0",
+  "workload_id": "workload-nested",
+  "clock_quality": "monotonic_local",
+  "completeness": "complete",
+  "sampling_policy": "always_on",
+  "nodes": [
+    {
+      "id": "parent_op",
+      "canonical_operation_id": "order.handle",
+      "service": "order-api",
+      "kind": "server",
+      "span_id": "0000000000000301",
+      "start_utc_ns": 1700000000000000000,
+      "end_utc_ns": 1700000000100000000,
+      "duration_ns": 100000000,
+      "exclusive_duration_ns": 30000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "systemcircuit.operation.id": "order.handle"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    },
+    {
+      "id": "child_op",
+      "canonical_operation_id": "order.db_query",
+      "service": "order-api",
+      "kind": "client",
+      "span_id": "0000000000000302",
+      "start_utc_ns": 1700000000010000000,
+      "end_utc_ns": 1700000000080000000,
+      "duration_ns": 70000000,
+      "exclusive_duration_ns": 70000000,
+      "host": "local-bench-01",
+      "attributes": {
+        "db.system": "sqlite",
+        "systemcircuit.operation.id": "order.db_query"
+      },
+      "status": "ok",
+      "provenance": "OBSERVED"
+    }
+  ],
+  "edges": [
+    {
+      "source": "parent_op",
+      "target": "child_op",
+      "edge_type": "parent_of",
+      "evidence_ref": "otel:parent:0000000000000301",
+      "confidence": "exact"
+    }
+  ],
+  "warnings": [],
+  "artifact_hashes": {}
+}

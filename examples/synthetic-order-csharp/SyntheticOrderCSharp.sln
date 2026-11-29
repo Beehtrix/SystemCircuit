@@ -1,0 +1,28 @@
+
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.0.31903.59
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SyntheticOrder.Api", "src\SyntheticOrder.Api\SyntheticOrder.Api.csproj", "{B7E3A8F1-4D2C-4E6B-9A10-1F2E3D4C5B6A}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "SyntheticOrder.Api.Tests", "tests\SyntheticOrder.Api.Tests\SyntheticOrder.Api.Tests.csproj", "{C8F4B9A2-5E3D-4F7C-AB21-2A3F4E5D6C7B}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B7E3A8F1-4D2C-4E6B-9A10-1F2E3D4C5B6A}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B7E3A8F1-4D2C-4E6B-9A10-1F2E3D4C5B6A}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B7E3A8F1-4D2C-4E6B-9A10-1F2E3D4C5B6A}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B7E3A8F1-4D2C-4E6B-9A10-1F2E3D4C5B6A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{C8F4B9A2-5E3D-4F7C-AB21-2A3F4E5D6C7B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{C8F4B9A2-5E3D-4F7C-AB21-2A3F4E5D6C7B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{C8F4B9A2-5E3D-4F7C-AB21-2A3F4E5D6C7B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{C8F4B9A2-5E3D-4F7C-AB21-2A3F4E5D6C7B}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal

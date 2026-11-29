@@ -1,0 +1,80 @@
+SystemCircuit
+Copyright 2026 SystemCircuit Contributors
+
+This product is licensed under the Apache License, Version 2.0 (the "License").
+You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
+
+================================================================================
+Third-Party Direct Dependencies & Attributions (M0 Rust Workspace)
+================================================================================
+
+SystemCircuit includes or depends on the following direct third-party open-source
+components (see `upstream/AUDIT.md` and `Cargo.lock` for exact pinned versions
+and transitive dependency license records):
+
+- serde (1.0.229) — MIT OR Apache-2.0
+  https://github.com/serde-rs/serde
+  Copyright (c) Serde Developers
+
+- serde_json (1.0.154) — MIT OR Apache-2.0
+  https://github.com/serde-rs/json
+  Copyright (c) Serde Developers
+
+- schemars (0.8.22) — MIT
+  https://github.com/GREsau/schemars
+  Copyright (c) Graham Esau
+
+- thiserror (2.0.21) — MIT OR Apache-2.0
+  https://github.com/dtolnay/thiserror
+  Copyright (c) David Tolnay
+
+- petgraph (0.7.1) — MIT OR Apache-2.0
+  https://github.com/petgraph/petgraph
+  Copyright (c) petgraph developers
+
+- tracing (0.1.44) & tracing-subscriber (0.3.23) — MIT
+  https://github.com/tokio-rs/tracing
+  Copyright (c) Tokio Contributors
+
+- tokio (1.54.1) — MIT
+  https://github.com/tokio-rs/tokio
+  Copyright (c) Tokio Contributors
+
+- axum (0.8.9) — MIT
+  https://github.com/tokio-rs/axum
+  Copyright (c) Axum Contributors
+
+- clap (4.6.10) — MIT OR Apache-2.0
+  https://github.com/clap-rs/clap
+  Copyright (c) Kevin K. and clap contributors
+
+- sha2 (0.10.9) — MIT OR Apache-2.0
+  https://github.com/RustCrypto/hashes
+  Copyright (c) RustCrypto Developers
+
+- hex (0.4.3) — MIT OR Apache-2.0
+  https://github.com/KokaKiwi/rust-hex
+  Copyright (c) KokaKiwi and rust-hex contributors
+
+- jsonschema (0.28.3) — MIT
+  https://github.com/Stranger6667/jsonschema
+  Copyright (c) Dmitry Dygalo
+
+================================================================================
+Conceptual References (No Code Imported)
+================================================================================
+
+SystemCircuit's attribution graph visualization concepts were informed by public
+research and open-source reference designs, including:
+- decoderesearch/circuit-tracer (MIT) — conceptual reference only; no code,
+  neural algorithms, or PyTorch dependencies are included.
+- anthropics/attribution-graphs-frontend (MIT, archived) — conceptual UI
+  reference only; no code is included.
+
+================================================================================
+Notice Maintenance Policy
+================================================================================
+
+Whenever a new direct dependency, vendored snippet, or third-party Apache-2.0
+NOTICE requirement is added to SystemCircuit (Rust, .NET, or UI), this NOTICE
+file and `upstream/AUDIT.md` MUST be updated in the same change.
