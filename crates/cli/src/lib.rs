@@ -8,6 +8,7 @@ pub mod explorer;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -16,9 +17,11 @@ use systemcircuit_analysis::{
     PathResult,
 };
 use systemcircuit_contracts::{
-    canonical_json_bytes, checked_duration_ns, ComparisonReport, ContractError, GraphSnapshot,
-    GraphWarning, NodeDurationOverride, SimulationRequest, SimulationResult, SCHEMA_VERSION_V1,
+    canonical_json_bytes, checked_duration_ns, sha256_hex, ComparisonReport, ContractError,
+    EvidenceClass, ExperimentManifest, GraphSnapshot, GraphWarning, NodeDurationOverride,
+    SimulationRequest, SimulationResult, SCHEMA_VERSION_V1,
 };
+use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{normalize_with_policy, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
@@ -158,6 +161,35 @@ pub enum Commands {
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
         store: PathBuf,
     },
+
+    /// Plan or execute a policy-gated controlled experiment from a manifest JSON file.
+    Experiment {
+        /// Experiment action (`plan` or `run`).
+        #[command(subcommand)]
+        action: ExperimentCommands,
+    },
+}
+
+/// Subcommands under `sc experiment`.
+#[derive(Debug, Subcommand)]
+pub enum ExperimentCommands {
+    /// Parse an ExperimentManifest, validate policy, and emit a deterministic JSON plan without executing.
+    Plan {
+        /// Path to the ExperimentManifest JSON file.
+        manifest: PathBuf,
+        /// Optional UTC timestamp in RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`) for expiration checking.
+        #[arg(long)]
+        now_utc: Option<String>,
+    },
+
+    /// Strictly authorize and execute a policy-gated ExperimentManifest (exits nonzero if denied).
+    Run {
+        /// Path to the ExperimentManifest JSON file.
+        manifest: PathBuf,
+        /// Optional UTC timestamp in RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`) for expiration checking.
+        #[arg(long)]
+        now_utc: Option<String>,
+    },
 }
 
 /// Version metadata emitted by `sc version`.
@@ -222,6 +254,58 @@ pub struct ViewOutput {
     pub is_lower_bound_only: bool,
     /// Number of warnings rendered in the explorer.
     pub warning_count: usize,
+}
+
+/// Deterministic JSON plan and authorization status emitted by `sc experiment plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentPlanOutput {
+    /// Contract schema version.
+    pub schema_version: String,
+    /// Experiment identifier from the manifest.
+    pub experiment_id: String,
+    /// Lowercase SHA-256 hex digest of the canonical manifest JSON bytes.
+    pub manifest_hash: String,
+    /// Target service or binary under test.
+    pub target: String,
+    /// Bounded experiment action.
+    pub action: String,
+    /// Target execution environment.
+    pub environment: String,
+    /// Whether the manifest declares `approved: true`.
+    pub approved: bool,
+    /// Manifest UTC expiration timestamp.
+    pub expires_at_utc: String,
+    /// UTC timestamp used for expiration evaluation.
+    pub checked_at_utc: String,
+    /// Whether the manifest passed all policy authorization checks.
+    pub authorized: bool,
+    /// Denial reason when `authorized == false`.
+    pub denial_reason: Option<String>,
+    /// Effective environment policy evaluated against the manifest.
+    pub policy: EnvironmentPolicy,
+}
+
+/// Deterministic JSON output emitted by `sc experiment run` after strict authorization succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentRunOutput {
+    /// Contract schema version.
+    pub schema_version: String,
+    /// Experiment identifier from the manifest.
+    pub experiment_id: String,
+    /// Lowercase SHA-256 hex digest of the canonical manifest JSON bytes.
+    pub manifest_hash: String,
+    /// Target service or binary under test.
+    pub target: String,
+    /// Bounded experiment action.
+    pub action: String,
+    /// Target execution environment.
+    pub environment: String,
+    /// UTC timestamp used for expiration evaluation.
+    pub checked_at_utc: String,
+    /// Always `true` when `sc experiment run` succeeds (denied manifests exit nonzero).
+    pub authorized: bool,
+    /// Epistemic provenance (`EvidenceClass::Experimental`).
+    pub evidence_class: EvidenceClass,
 }
 
 /// Executes a parsed [`Cli`] command and returns canonical deterministic JSON for stdout.
@@ -304,6 +388,16 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             let view = cmd_prune(&run, trace.as_deref(), min_share_bps, &store)?;
             to_canonical_json_string(&view)
         }
+        Commands::Experiment { action } => match action {
+            ExperimentCommands::Plan { manifest, now_utc } => {
+                let plan = cmd_experiment_plan(&manifest, now_utc.as_deref())?;
+                to_canonical_json_string(&plan)
+            }
+            ExperimentCommands::Run { manifest, now_utc } => {
+                let run_out = cmd_experiment_run(&manifest, now_utc.as_deref())?;
+                to_canonical_json_string(&run_out)
+            }
+        },
     }
 }
 
@@ -758,6 +852,104 @@ fn dedup_and_sort_warnings(warnings: &mut Vec<GraphWarning>) {
         (&a.code, &a.message, &a.node_ids).cmp(&(&b.code, &b.message, &b.node_ids))
     });
     warnings.dedup();
+}
+
+/// Parses an [`ExperimentManifest`] JSON file and evaluates policy authorization without executing.
+pub fn cmd_experiment_plan(
+    manifest_path: &Path,
+    now_utc: Option<&str>,
+) -> Result<ExperimentPlanOutput, ContractError> {
+    let manifest = load_experiment_manifest(manifest_path)?;
+    let manifest_hash = sha256_hex(&canonical_json_bytes(&manifest)?);
+    let policy = EnvironmentPolicy::default();
+    let checked_at_utc = now_utc.map_or_else(current_utc_rfc3339, ToOwned::to_owned);
+
+    let (authorized, denial_reason) = match authorize_manifest(&manifest, &policy, &checked_at_utc)
+    {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err.to_string())),
+    };
+
+    Ok(ExperimentPlanOutput {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        experiment_id: manifest.experiment_id,
+        manifest_hash,
+        target: manifest.target,
+        action: manifest.action,
+        environment: manifest.environment,
+        approved: manifest.approved,
+        expires_at_utc: manifest.expires_at_utc,
+        checked_at_utc,
+        authorized,
+        denial_reason,
+        policy,
+    })
+}
+
+/// Strictly authorizes an [`ExperimentManifest`] JSON file before execution.
+///
+/// Fails closed with [`ContractError::PermissionDenied`] (causing a nonzero exit code) on
+/// unapproved, expired, production, disallowed-environment, or external-write manifests.
+pub fn cmd_experiment_run(
+    manifest_path: &Path,
+    now_utc: Option<&str>,
+) -> Result<ExperimentRunOutput, ContractError> {
+    let manifest = load_experiment_manifest(manifest_path)?;
+    let manifest_hash = sha256_hex(&canonical_json_bytes(&manifest)?);
+    let policy = EnvironmentPolicy::default();
+    let checked_at_utc = now_utc.map_or_else(current_utc_rfc3339, ToOwned::to_owned);
+
+    authorize_manifest(&manifest, &policy, &checked_at_utc)?;
+
+    Ok(ExperimentRunOutput {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        experiment_id: manifest.experiment_id,
+        manifest_hash,
+        target: manifest.target,
+        action: manifest.action,
+        environment: manifest.environment,
+        checked_at_utc,
+        authorized: true,
+        evidence_class: EvidenceClass::Experimental,
+    })
+}
+
+fn load_experiment_manifest(path: &Path) -> Result<ExperimentManifest, ContractError> {
+    let raw = read_bounded_bundle(path, DEFAULT_MAX_PAYLOAD_BYTES)?;
+    serde_json::from_slice(&raw).map_err(|err| {
+        ContractError::Serialization(format!(
+            "failed to parse ExperimentManifest JSON '{}': {err}",
+            path.display()
+        ))
+    })
+}
+
+fn current_utc_rfc3339() -> String {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    format_unix_secs_rfc3339(unix_secs)
+}
+
+fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
+    let days = i64::try_from(unix_secs / 86_400).unwrap_or(0);
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 fn to_canonical_json_string<T: Serialize>(value: &T) -> Result<String, ContractError> {

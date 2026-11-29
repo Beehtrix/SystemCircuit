@@ -9,6 +9,7 @@ description = "Gated isolated experiment runner and manifest policy enforcement"
 
 [dependencies]
 systemcircuit-contracts = { path = "../contracts" }
+systemcircuit-store = { path = "../store" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

@@ -1266,6 +1266,7 @@ dependencies = [
  "serde_json",
  "systemcircuit-analysis",
  "systemcircuit-contracts",
+ "systemcircuit-experiments",
  "systemcircuit-graph",
  "systemcircuit-ingest",
  "systemcircuit-simulation",
@@ -1292,6 +1293,7 @@ dependencies = [
  "serde",
  "serde_json",
  "systemcircuit-contracts",
+ "systemcircuit-store",
  "thiserror",
 ]
 

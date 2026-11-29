@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use systemcircuit_cli::{GraphOutput, ImportOutput, VersionOutput, ViewOutput};
+use systemcircuit_cli::{
+    ExperimentPlanOutput, ExperimentRunOutput, GraphOutput, ImportOutput, VersionOutput, ViewOutput,
+};
 use systemcircuit_contracts::{
-    ComparisonNodeStatus, ComparisonReport, EvidenceClass, GraphSnapshot, GraphWarning,
-    SimulationResult, SCHEMA_VERSION_V1,
+    ComparisonNodeStatus, ComparisonReport, EvidenceClass, ExperimentLimits, ExperimentManifest,
+    GraphSnapshot, GraphWarning, SimulationResult, SCHEMA_VERSION_V1,
 };
 use systemcircuit_simulation::{
     PrunedGraphView, WARNING_SIMULATION_PATH_SWITCHED, WARNING_SIMULATION_ZERO_SAVINGS,
@@ -845,4 +847,140 @@ fn e2e_view_with_simulation_and_compare_renders_caveats_and_escapes_xss() {
     assert!(!html.contains("<script>alert('cmp-xss')</script>"));
     assert!(html.contains("&lt;script&gt;alert(&#x27;sim-xss&#x27;)&lt;/script&gt;"));
     assert!(html.contains("&lt;script&gt;alert(&#x27;cmp-xss&#x27;)&lt;/script&gt;"));
+}
+
+fn sample_experiment_manifest() -> ExperimentManifest {
+    ExperimentManifest {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        experiment_id: "exp-cli-01".to_owned(),
+        approved: true,
+        target: "synthetic-order-rust".to_owned(),
+        action: "ab_benchmark_compare".to_owned(),
+        limits: ExperimentLimits {
+            max_duration_secs: 300,
+            max_cpu_millicores: Some(2000),
+            max_memory_bytes: Some(256 * 1024 * 1024),
+            max_error_rate_bps: 100,
+            allow_external_writes: false,
+        },
+        expires_at_utc: "2026-12-31T23:59:59Z".to_owned(),
+        rollback_plan: "Revert candidate revision and restore baseline".to_owned(),
+        owner: "perf-eng@example.com".to_owned(),
+        environment: "local".to_owned(),
+        hypothesis: "Candidate reduces p95 latency by >= 5ms".to_owned(),
+        provenance: EvidenceClass::Experimental,
+        artifact_hashes: std::collections::BTreeMap::new(),
+    }
+}
+
+#[test]
+fn e2e_experiment_plan_and_run_enforce_deny_by_default_policy() {
+    let tmp = TempTestDir::new("experiment-cli");
+    let approved_path = tmp.path().join("approved_manifest.json");
+    let unapproved_path = tmp.path().join("unapproved_manifest.json");
+    let expired_path = tmp.path().join("expired_manifest.json");
+    let prod_path = tmp.path().join("prod_manifest.json");
+    let writes_path = tmp.path().join("writes_manifest.json");
+
+    let base_manifest = sample_experiment_manifest();
+
+    let mut unapproved = base_manifest.clone();
+    unapproved.approved = false;
+
+    let mut expired = base_manifest.clone();
+    expired.expires_at_utc = "2026-11-01T00:00:00Z".to_owned();
+
+    let mut prod = base_manifest.clone();
+    prod.environment = "production".to_owned();
+
+    let mut ext_writes = base_manifest.clone();
+    ext_writes.limits.allow_external_writes = true;
+
+    for (path, manifest) in [
+        (&approved_path, &base_manifest),
+        (&unapproved_path, &unapproved),
+        (&expired_path, &expired),
+        (&prod_path, &prod),
+        (&writes_path, &ext_writes),
+    ] {
+        fs::write(path, serde_json::to_vec_pretty(manifest).unwrap()).expect("write manifest");
+    }
+
+    let now = "2026-11-29T12:00:00Z";
+
+    // 1. `sc experiment plan` on approved manifest -> authorized: true, deterministic output
+    let plan_ok_1 = run_sc_ok(&[
+        "experiment",
+        "plan",
+        approved_path.to_str().unwrap(),
+        "--now-utc",
+        now,
+    ]);
+    let plan_ok_2 = run_sc_ok(&[
+        "experiment",
+        "plan",
+        approved_path.to_str().unwrap(),
+        "--now-utc",
+        now,
+    ]);
+    assert_eq!(
+        plan_ok_1, plan_ok_2,
+        "sc experiment plan must be deterministic"
+    );
+    let plan_res: ExperimentPlanOutput =
+        serde_json::from_slice(&plan_ok_1).expect("parse ExperimentPlanOutput");
+    assert!(plan_res.authorized);
+    assert!(plan_res.denial_reason.is_none());
+    assert_eq!(plan_res.experiment_id, "exp-cli-01");
+
+    // 2. `sc experiment plan` on unapproved manifest -> authorized: false with denial_reason
+    let plan_denied = run_sc_ok(&[
+        "experiment",
+        "plan",
+        unapproved_path.to_str().unwrap(),
+        "--now-utc",
+        now,
+    ]);
+    let plan_denied_res: ExperimentPlanOutput =
+        serde_json::from_slice(&plan_denied).expect("parse denied ExperimentPlanOutput");
+    assert!(!plan_denied_res.authorized);
+    assert!(plan_denied_res.denial_reason.is_some());
+
+    // 3. `sc experiment run` on approved manifest -> exit 0, authorized: true
+    let run_ok = run_sc_ok(&[
+        "experiment",
+        "run",
+        approved_path.to_str().unwrap(),
+        "--now-utc",
+        now,
+    ]);
+    let run_res: ExperimentRunOutput =
+        serde_json::from_slice(&run_ok).expect("parse ExperimentRunOutput");
+    assert!(run_res.authorized);
+    assert_eq!(run_res.evidence_class, EvidenceClass::Experimental);
+
+    // 4. `sc experiment run` on unapproved, expired, prod, or external-writes -> NONZERO EXIT!
+    for (label, path) in [
+        ("unapproved", &unapproved_path),
+        ("expired", &expired_path),
+        ("production", &prod_path),
+        ("external_writes", &writes_path),
+    ] {
+        let out = run_sc(&[
+            "experiment",
+            "run",
+            path.to_str().unwrap(),
+            "--now-utc",
+            now,
+        ]);
+        assert!(
+            !out.status.success(),
+            "sc experiment run MUST exit nonzero for {label} manifest"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on denial");
+        assert!(
+            !out.stderr.is_empty(),
+            "stderr must explain denial for {label} manifest"
+        );
+    }
 }
