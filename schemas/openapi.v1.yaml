@@ -1,0 +1,463 @@
+openapi: 3.1.0
+info:
+  title: SystemCircuit Local HTTP v1 API
+  version: 1.0.0
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+  description: |
+    Deterministic, localhost-only HTTP v1 read, comparison, and fixed-DAG simulation API
+    implemented by `systemcircuit-server` (`crates/server/src/lib.rs`).
+
+    ## Security & Binding Defaults
+    - **Loopback-only by default**: The server binds strictly to `127.0.0.1:8090` (or `::1`)
+      and refuses non-loopback addresses unless `allow_non_loopback = true` is explicitly
+      enabled after a threat-model review.
+    - **Path-traversal protection**: All `run_id` and `trace_id` parameters are validated
+      against `^[A-Za-z0-9._-]+$` (rejecting `/`, `\`, `..`, NUL bytes, and empty values)
+      before any filesystem access.
+    - **Integrity verification**: Stored artifacts are verified against SHA-256 digests in
+      `manifest.json` on read.
+    - **Zero AI/LLM dependencies**: All responses are deterministic computations backed by
+      versioned v1 contracts (`schemas/*.v1.schema.json`).
+
+servers:
+  - url: http://127.0.0.1:8090
+    description: Default localhost-only SystemCircuit server (no public listener by default)
+
+tags:
+  - name: Health
+    description: Server liveness and contract schema version.
+  - name: Runs
+    description: Read-only access to local SHA-256 verified runs, manifests, and execution graphs.
+  - name: Analysis
+    description: Cross-version run comparisons and fixed-DAG counterfactual simulations.
+
+paths:
+  /v1/health:
+    get:
+      operationId: getHealth
+      tags: [Health]
+      summary: Server health and contract schema version
+      responses:
+        '200':
+          description: Server is healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /v1/runs:
+    get:
+      operationId: listRuns
+      tags: [Runs]
+      summary: List valid run identifiers in the local run store
+      description: Returns a deterministically sorted list of verified run IDs.
+      responses:
+        '200':
+          description: Deterministically sorted run identifiers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListRunsResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/runs/{run_id}/manifest:
+    get:
+      operationId: getRunManifest
+      tags: [Runs]
+      summary: Retrieve the SHA-256 verified manifest for a run
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: Run manifest with artifact SHA-256 digests.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunManifest'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '404':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/runs/{run_id}/graphs/{trace_id}:
+    get:
+      operationId: getGraphDetail
+      tags: [Runs]
+      summary: Retrieve a trace's GraphSnapshot, critical-path analysis, and attribution report
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+        - $ref: '#/components/parameters/TraceId'
+      responses:
+        '200':
+          description: Execution graph snapshot with deterministic critical-path and attribution results.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphDetailResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '404':
+          $ref: '#/components/responses/ApiError'
+        '422':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/comparisons:
+    post:
+      operationId: postComparison
+      tags: [Analysis]
+      summary: Compare a baseline run against a candidate run
+      description: |
+        Aligns baseline and candidate execution graphs (using optional canonical operation
+        mappings), computes deterministic latency distributions, flags regressions, and never
+        hides unmatched operations, incomplete data, or error-rate increases.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComparisonApiRequest'
+      responses:
+        '200':
+          description: Deterministic cross-version comparison report.
+          content:
+            application/json:
+              schema:
+                $ref: './comparison-report.v1.schema.json'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '404':
+          $ref: '#/components/responses/ApiError'
+        '422':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/simulations:
+    post:
+      operationId: postSimulation
+      tags: [Analysis]
+      summary: Run a fixed-DAG counterfactual simulation on a stored trace
+      description: |
+        Evaluates conditional node duration overrides on a fixed execution DAG. Results carry
+        `simulated` provenance and explicit modeling assumptions; they are not causal
+        guarantees until validated by a controlled experiment.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SimulationApiRequest'
+      responses:
+        '200':
+          description: Conditional fixed-DAG counterfactual simulation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SimulationResult'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '404':
+          $ref: '#/components/responses/ApiError'
+        '413':
+          $ref: '#/components/responses/ApiError'
+        '422':
+          $ref: '#/components/responses/ApiError'
+
+components:
+  parameters:
+    RunId:
+      name: run_id
+      in: path
+      required: true
+      description: Safe run identifier (`[A-Za-z0-9._-]+`, no path traversal).
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]+$'
+    TraceId:
+      name: trace_id
+      in: path
+      required: true
+      description: Safe trace identifier (`[A-Za-z0-9._-]+`, no path traversal).
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]+$'
+
+  responses:
+    ApiError:
+      description: Typed SystemCircuit API error envelope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorBody'
+
+  schemas:
+    HealthResponse:
+      type: object
+      required: [status, schema_version]
+      properties:
+        status:
+          type: string
+          example: ok
+        schema_version:
+          type: string
+          example: 1.0.0
+
+    ListRunsResponse:
+      type: object
+      required: [runs]
+      properties:
+        runs:
+          type: array
+          items:
+            type: string
+            pattern: '^[A-Za-z0-9._-]+$'
+
+    RunManifest:
+      type: object
+      required:
+        - schema_version
+        - run_id
+        - source_revision
+        - workload_id
+        - created_at_utc
+        - artifacts
+      properties:
+        schema_version:
+          type: string
+          example: 1.0.0
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        source_revision:
+          type: string
+        workload_id:
+          type: string
+        created_at_utc:
+          type: string
+          format: date-time
+        artifacts:
+          type: object
+          description: Deterministic map of relative artifact path to lowercase SHA-256 hex digest.
+          additionalProperties:
+            type: string
+            pattern: '^[0-9a-f]{64}$'
+
+    GraphDetailResponse:
+      type: object
+      required: [graph, critical_path, attribution]
+      properties:
+        graph:
+          $ref: './graph-snapshot.v1.schema.json'
+        critical_path:
+          $ref: '#/components/schemas/PathResult'
+        attribution:
+          $ref: '#/components/schemas/AttributionReport'
+
+    PathResult:
+      type: object
+      description: Deterministic topological DP critical-path and slack analysis result.
+      required:
+        - critical_path_ns
+        - critical_nodes
+        - has_critical_path_tie
+        - node_timings
+        - warnings
+        - evidence
+      properties:
+        critical_path_ns:
+          type: integer
+          minimum: 0
+        critical_nodes:
+          type: array
+          items:
+            type: string
+        has_critical_path_tie:
+          type: boolean
+        node_timings:
+          type: object
+          additionalProperties:
+            type: object
+        warnings:
+          type: array
+          items:
+            type: object
+        evidence:
+          $ref: './evidence-record.v1.schema.json'
+
+    AttributionReport:
+      type: object
+      description: Deterministic zero-double-counting operation attribution report.
+      required:
+        - total_exclusive_ns
+        - critical_path_ns
+        - operations
+        - evidence
+      properties:
+        total_exclusive_ns:
+          type: integer
+          minimum: 0
+        critical_path_ns:
+          type: integer
+          minimum: 0
+        operations:
+          type: array
+          items:
+            type: object
+        evidence:
+          $ref: './evidence-record.v1.schema.json'
+
+    OperationMapping:
+      type: object
+      required: [baseline_operation_id, candidate_operation_id, canonical_operation_id]
+      properties:
+        baseline_operation_id:
+          type: string
+        candidate_operation_id:
+          type: string
+        canonical_operation_id:
+          type: string
+
+    ComparisonApiRequest:
+      type: object
+      required: [baseline_run_id, candidate_run_id]
+      properties:
+        baseline_run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        candidate_run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        mapping:
+          type: array
+          default: []
+          items:
+            $ref: '#/components/schemas/OperationMapping'
+
+    NodeDurationOverride:
+      type: object
+      required: [node_id, target_duration_ns]
+      properties:
+        node_id:
+          type: string
+        target_duration_ns:
+          type: integer
+          minimum: 0
+
+    SimulationRequest:
+      type: object
+      required: [schema_version, request_id, run_id, trace_id, overrides]
+      properties:
+        schema_version:
+          type: string
+          example: 1.0.0
+        request_id:
+          type: string
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        trace_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        outcome_id:
+          type: [string, 'null']
+        overrides:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeDurationOverride'
+
+    SimulationApiRequest:
+      type: object
+      required: [run_id, trace_id, request]
+      properties:
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        trace_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        request:
+          $ref: '#/components/schemas/SimulationRequest'
+
+    SimulationResult:
+      type: object
+      required:
+        - schema_version
+        - request_id
+        - provenance
+        - completeness
+        - baseline_critical_path_ns
+        - simulated_critical_path_ns
+        - predicted_savings_ns
+        - baseline_critical_nodes
+        - simulated_critical_nodes
+        - path_switched
+        - assumptions
+        - warnings
+        - artifact_hashes
+      properties:
+        schema_version:
+          type: string
+          example: 1.0.0
+        request_id:
+          type: string
+        provenance:
+          type: string
+          enum: [simulated]
+        completeness:
+          type: string
+          enum: [complete, incomplete, unknown]
+        baseline_critical_path_ns:
+          type: integer
+          minimum: 0
+        simulated_critical_path_ns:
+          type: integer
+          minimum: 0
+        predicted_savings_ns:
+          type: integer
+        baseline_critical_nodes:
+          type: array
+          items:
+            type: string
+        simulated_critical_nodes:
+          type: array
+          items:
+            type: string
+        path_switched:
+          type: boolean
+        assumptions:
+          type: array
+          items:
+            type: string
+        warnings:
+          type: array
+          items:
+            type: object
+        artifact_hashes:
+          type: object
+          additionalProperties:
+            type: string
+            pattern: '^[0-9a-f]{64}$'
+
+    ApiErrorBody:
+      type: object
+      required: [error, code]
+      properties:
+        error:
+          type: string
+          description: Human-readable error message.
+        code:
+          type: string
+          description: Stable machine-readable error code.
+          enum:
+            - INVALID_RUN_ID
+            - INVALID_TRACE_ID
+            - RUN_NOT_FOUND
+            - TRACE_NOT_FOUND
+            - NO_GRAPHS_FOUND
+            - VALIDATION_ERROR
+            - UNSUPPORTED
+            - ARITHMETIC_OVERFLOW
+            - LIMIT_EXCEEDED
+            - SERIALIZATION_ERROR
+            - PERMISSION_DENIED

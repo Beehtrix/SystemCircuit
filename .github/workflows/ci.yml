@@ -41,3 +41,8 @@ jobs:
         run: |
           dotnet build examples/synthetic-order-csharp --configuration Release
           dotnet test examples/synthetic-order-csharp --configuration Release --no-build
+      - name: Build and test .NET SDK
+        if: hashFiles('sdk/dotnet/**/*.csproj') != ''
+        run: |
+          dotnet build sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release
+          dotnet test sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release --no-build

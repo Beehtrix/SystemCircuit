@@ -1,50 +1,51 @@
 # SystemCircuit Execution Status Ledger
 
-- **Project**: SystemCircuit v1
-- **Completed Milestones**:
-  - **M0** — **GATE PASSED** (commit `d139c0c`, independently verified by QA/Security)
-  - **M1** — **GATE PASSED** (independently verified by M1 QA/Security)
-- **Next Gate**: **Awaiting Owner Authorization to Proceed to M2** (`B09` Critical Path, Slack & Attribution in `crates/analysis`, `B10` CLI `sc` import/graph/export & basic local explorer)
-- **Private Evidence Path**: `runs/` (git-ignored by default); public fixtures in `fixtures/` are 100% synthetic.
-- **Pending Owner Input (for M6 real dogfood — not blocking M2–M5)**: Authorized C# and Rust repository paths/revisions, workload, permissions, resource/cost limits, parity exceptions, and performance targets.
+- **Project**: SystemCircuit v1 (`0.1.0-alpha.0`)
+- **Completed & Independently Verified Milestones**:
+  - **M0** (`d139c0c`) — Workspace bootstrap, ADRs 0001–0006, OSS/license audit, v1 contracts & JSON Schemas, independent fixture oracles, synthetic C#/Rust apps — **GATE PASS**
+  - **M1** (`de505fa`) — OTLP/JSON importer (`crates/ingest`), temporal execution DAG builder & property tests (`crates/graph`), real C# & Rust OTLP trace exports — **GATE PASS**
+  - **M2** (`0dc7175`) — Critical path, slack, tie detection, zero-double-count attribution (`crates/analysis`), content-addressed local store (`crates/store`), `sc` CLI & CSP/XSS-safe HTML+SVG explorer (`crates/cli`) — **GATE PASS**
+  - **M3 / Release R1** (`6ef3b28`) — Behavioral parity runner (`crates/experiments`), cross-language canonical mapping & regression comparison (`crates/analysis/src/compare.rs`, `sc compare`), measured R1 instrumentation overhead benchmark — **GATE PASS**
+  - **M4 / Release R2** (`8d43be2`) — Fixed-DAG counterfactual simulation & display-only pruning invariants (`crates/simulation`), localhost-only HTTP v1 server (`crates/server`), `sc simulate`/`sc prune`, interactive what-if/compare HTML explorer — **GATE PASS**
+  - **M5** (`3e0a33f`) — Gated isolated experiment runner (deny-by-default manifest policy, expiration, parity abort, error-rate rollback), folded-stack profiler import adapter, SHA-256 content-addressed evidence bundles, `sc experiment plan/run` — **GATE PASS**
+  - **M6 / Release R3 (Synthetic Dogfood)** (`07ba243`) — End-to-end Stage A–E parity-gated randomized interleaved A/B Rust optimization experiment (`sequential_checks` vs `parallel_checks`) in Release mode with VIP holdout validation and SHA-256 verified evidence bundle under `runs/m6-synthetic-order-opt/` — **GATE PASS (Synthetic)**
+  - **M7 / Release R4** — Rust `systemcircuit-sdk`, .NET `sdk/dotnet/SystemCircuit.Sdk` (+ xUnit suite), `schemas/openapi.v1.yaml`, `docs/PUBLIC-DEMO.md`, `docs/SECURITY-AND-LIMITS.md`, CI updated — **GATE PASS**
+- **Private Evidence Path**: `runs/` (git-ignored by default); all committed fixtures under `fixtures/` are 100% synthetic.
+- **Pending Owner Input (for Private M6 Real-Service Dogfood)**: Authorized C# and Rust repository paths/revisions, workload, permissions, resource/cost limits, parity exceptions, and performance targets. The full harness is ready to run as soon as those inputs are supplied.
 
-## Backlog Status (M0–M1 Complete, M2 Ready)
+## Complete Backlog Status (B01–B21)
 
-| ID | Milestone | Owner Role | Dependencies | State | Evidence / Deliverable |
-|---|---|---|---|---|---|
-| B01 | M0 | Lead Architect | none | **DONE** | Root `Cargo.toml` (11 crates), `.github/workflows/ci.yml`, Apache-2.0 `LICENSE`, `.gitignore`, `README.md`, `benchmarks/METHODOLOGY.md`, `ADR-0001`, `ADR-0004`, `ADR-0005` |
-| B02 | M0 | OSS Engineer | none | **DONE** | `upstream/AUDIT.md`, `NOTICE`, `ADR-0006` (0 copyleft, 0 AI/LLM runtime deps) |
-| B03 | M0 | Graph Engineer | none | **DONE** | `crates/contracts` (`SCHEMA_VERSION_V1 = "1.0.0"`), 4 checked-in JSON Schemas in `schemas/`, `ADR-0002`, `ADR-0003`, 14 synthetic fixtures in `fixtures/synthetic/` |
-| B04 | M0 | Independent QA & Security | B03 | **DONE** | `crates/contracts/tests/oracle_m0.rs` (13 independent oracle & security tests), M0 Gate **PASS** |
-| B05 | M0 | Migration Engineer | none | **DONE** | `examples/synthetic-order-csharp/`, `examples/synthetic-order-rust/`, `fixtures/migration/order-api-contract.v1.json`, `operation-mapping.v1.json` |
-| B06 | M1 | Telemetry Engineer | B03 | **DONE** | `crates/ingest` (standard OTLP/JSON importer, 7 security limits, sensitive-attribute redaction, deterministic deduplication), 5 synthetic OTLP fixtures in `fixtures/synthetic/otlp/`, 12/12 tests passing |
-| B07 | M1 | Graph Engineer | B06 | **DONE** | `crates/graph` (temporal execution DAG builder, exact clipped-interval union exclusive duration, `petgraph` cycle detection, gap/skew/missing-parent/multiple-roots/sampling flags, 64-seed property tests), 14/14 tests passing |
-| B08 | M1 | Migration Engineer | B05 | **DONE** | Real OTLP/JSON capture & export (`OtlpJsonActivityExporter` in C#, `OtlpJsonSpanLayer` in Rust) generating `fixtures/migration/traces/csharp-order-gold.otlp.json` (5 spans) and `rust-order-gold.otlp.json` (6 spans, 1:N `order.payment`), 6/6 C# & 6/6 Rust tests passing |
-| M1-QA | M1 | Independent QA & Security | B06, B07, B08 | **DONE** | `crates/graph/tests/m1_e2e_qa.rs` (6 e2e tests verifying C# & Rust OTLP -> Ingest -> Graph -> JSON Schema, determinism, redaction, invalid fixtures), M1 Gate **PASS** |
-| B09 | M2 | Graph Engineer | B07 | **READY** | Critical path, slack, attribution, and evidence (`crates/analysis`) |
-| B10 | M2 | CLI/UI Engineer | B09 | **PENDING** | CLI `sc import/graph/export`, local store/explorer, golden snapshots (`crates/cli`, `crates/store`, `ui/`) |
+| ID | Milestone | Owner Role | State | Key Deliverable |
+|---|---|---|---|---|
+| B01 | M0 | Lead Architect | **DONE** | Monorepo workspace (11 Rust crates), CI, Apache-2.0 `LICENSE`, `ADR-0001/0004/0005`, `benchmarks/METHODOLOGY.md` |
+| B02 | M0 | OSS Engineer | **DONE** | `upstream/AUDIT.md`, `NOTICE`, `ADR-0006` (0 copyleft-only, 0 AI/LLM deps) |
+| B03 | M0 | Graph Engineer | **DONE** | `crates/contracts` v1, 4 JSON Schemas in `schemas/`, `ADR-0002/0003`, 14 synthetic fixtures |
+| B04 | M0 | Independent QA | **DONE** | `crates/contracts/tests/oracle_m0.rs` (13 independent oracle & security tests) |
+| B05 | M0 | Migration Engineer | **DONE** | Synthetic C# ASP.NET Core (.NET 10) & Rust Axum Order APIs + 12 golden vectors + broken-parity mode |
+| B06 | M1 | Telemetry Engineer | **DONE** | `crates/ingest` OTLP/JSON importer (7 security limits, redaction, dedupe, 5 valid/invalid OTLP fixtures) |
+| B07 | M1 | Graph Engineer | **DONE** | `crates/graph` temporal DAG builder (clipped-interval exclusive time, skew/gap/cycle flags, 64-seed property tests) |
+| B08 | M1 | Migration Engineer | **DONE** | Real OTLP/JSON trace exports on C# (`ActivityListener`) & Rust (`tracing_subscriber::Layer`) |
+| B09 | M2 | Graph Engineer | **DONE** | `crates/analysis` topological DP critical path, slack, tie detection, zero-double-count attribution |
+| B10 | M2 | CLI/UI Engineer | **DONE** | `crates/store` SHA-256 tamper-evident store + `crates/cli` (`sc import/graph/export/view`) + XSS-safe HTML+SVG explorer |
+| B11 | M3 | Migration Engineer | **DONE** | `crates/experiments/src/parity.rs` language-neutral parity runner (proves broken build fails hard gate) |
+| B12 | M3 | Graph/CLI Engineer | **DONE** | `crates/analysis/src/compare.rs` + `sc compare` (1:1, 1:N, N:1, removed/unmatched, outcome stratification, non-summing p95) |
+| B13 | M3 | QA/Experiments | **DONE** | Measured R1 instrumentation on/off overhead benchmark (Release: `+10.3 µs/req` on `6.7 µs` 0ms-sleep hot path, honestly reported) |
+| B14 | M4 | Graph Engineer | **DONE** | `crates/simulation` fixed-DAG counterfactual replay + 80-trial monotonicity + display-only pruning invariants |
+| B15 | M4 | CLI/UI Engineer | **DONE** | `crates/server` localhost-only HTTP v1 API + `sc simulate`/`sc prune` + what-if/compare HTML overlays |
+| B16 | M5 | Experiments Engineer | **DONE** | `crates/experiments/src/runner.rs` + `sc experiment plan/run` (deny-by-default, expiry, parity abort, error-rate rollback, bootstrap CIs) |
+| B17 | M5 | Experiments/QA | **DONE** | `crates/experiments/src/profiler.rs` (folded-stack adapter) + `bundle.rs` (SHA-256 content-addressed experiment bundles) |
+| B18 | M6 | Migration Engineer | **DONE (Synthetic)** | Parity-gated baseline vs candidate synthetic C#/Rust Order API (`12/12` golden vectors); ready for owner-supplied private repos |
+| B19 | M6 | Experiments Engineer | **DONE (Synthetic)** | Measured Release-mode Rust optimization (`sequential_checks` -> `parallel_checks`): `-16.74 ms` (`-50.2%`, 95% CI `[-16.85, -16.63] ms`), VIP holdout `-50.7%` (`25/25` parity), bundle verified at `runs/m6-synthetic-order-opt/` |
+| B20 | M7 | SDK Engineer | **DONE** | `crates/sdk` (`OperationAnnotation`, `operation_span`), `sdk/dotnet/SystemCircuit.Sdk` (+ 18 xUnit tests), `schemas/openapi.v1.yaml` |
+| B21 | M7 | Release Engineer | **DONE** | `docs/PUBLIC-DEMO.md`, `docs/SECURITY-AND-LIMITS.md`, CI updated for both .NET solutions |
 
-## Iteration Log
+## Final Full-System Verification Evidence (2026-11-29)
 
-### 2026-11-29 — M1 Complete & Independently Verified (B06–B08 + M1 QA)
-- **Milestone**: M1
-- **Tickets**: B06, B07, B08, M1 Independent QA
-- **Base Commit**: `d139c0c` (M0)
-- **Roles Executed**: Telemetry Engineer (B06), Graph Engineer (B07), Migration Engineer (B08), Independent QA & Security Engineer (M1 QA)
-- **Verification Commands & Outcomes**:
-  - `cargo fmt --all -- --check` — **PASS** (exit 0)
-  - `cargo check --workspace --all-targets` — **PASS** (exit 0)
-  - `cargo clippy --workspace --all-targets -- -D warnings` — **PASS** (exit 0; 0 warnings)
-  - `cargo test --workspace` — **PASS** (exit 0; **59 passed, 0 failed**: `contracts_v1` 8, `oracle_m0` 13, `ingest_otlp` 12, `graph_builder` 14, `m1_e2e_qa` 6, `synthetic-order-rust/contract_golden` 6)
-  - `dotnet build examples/synthetic-order-csharp --configuration Release` — **PASS** (exit 0; 0 warnings, 0 errors)
-  - `dotnet test examples/synthetic-order-csharp --configuration Release --no-build` — **PASS** (exit 0; **6 passed, 0 failed**)
-- **Supply-Chain & Security Audit**:
-  - 188 resolved packages in `Cargo.lock`: **0** AI/LLM/neural runtime dependencies, **0** copyleft-only dependencies, `#![forbid(unsafe_code)]` workspace-wide.
-- **Open Notes (Non-Blocking)**:
-  - Both B08 gold OTLP bundles unify `service.name = "synthetic-order"` and distinguish runtime via `telemetry.sdk.language` (`"csharp"` vs `"rust"`).
-  - Running the B08 OTLP golden tests regenerates `fixtures/migration/traces/*.otlp.json` with fresh real trace IDs/timestamps; consider gating overwrites behind `UPDATE_GOLDEN_TRACES=1` in M2 so CI test runs leave a clean git tree.
-- **Next Action**: Request owner authorization to proceed to **M2** (`B09` Critical Path/Slack/Attribution, `B10` CLI & Local Explorer).
-
-### 2026-11-29 — M0 Complete & Independently Verified (B01–B05)
-- **Milestone**: M0 (`d139c0c`)
-- **Verification**: `cargo fmt/check/clippy/test` (26 passed, 0 failed), `dotnet build/test` Release (5 passed, 0 failed), M0 Gate **PASS**.
+- `cargo fmt --all -- --check` — **PASS**
+- `cargo check --workspace --all-targets` — **PASS**
+- `cargo clippy --workspace --all-targets -- -D warnings` — **PASS** (0 warnings)
+- `cargo test --workspace` — **PASS** (**121 passed, 0 failed, 0 ignored**)
+- `dotnet build examples/synthetic-order-csharp --configuration Release && dotnet test ...` — **PASS** (**6 passed, 0 failed**)
+- `dotnet build sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release && dotnet test ...` — **PASS** (**18 passed, 0 failed**)
+- **Combined Automated Tests**: **145 passed, 0 failed, 0 skipped/ignored**
+- **Security & Supply Chain**: **0** AI/LLM/neural runtime dependencies, **0** copyleft-only crates, **0** `unsafe` blocks (`#![forbid(unsafe_code)]`), `/runs/` git-ignored, localhost-only API default, deny-by-default experiments.
