@@ -1,0 +1,525 @@
+//! SystemCircuit CLI library (`sc`) for deterministic trace import, graph/critical-path
+//! inspection, integrity-verified export, and self-contained XSS-safe local HTML exploration.
+
+#![forbid(unsafe_code)]
+
+pub mod explorer;
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use clap::{Parser, Subcommand};
+use serde::{Deserialize, Serialize};
+use systemcircuit_analysis::{attribute_trace, critical_path, AttributionReport, PathResult};
+use systemcircuit_contracts::{
+    canonical_json_bytes, checked_duration_ns, ContractError, GraphSnapshot, GraphWarning,
+    SCHEMA_VERSION_V1,
+};
+use systemcircuit_graph::{build_run_graphs, GraphPolicy};
+use systemcircuit_ingest::{normalize_with_policy, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
+use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
+
+/// Default local run store directory when `--store` is omitted.
+pub const DEFAULT_STORE_DIR: &str = ".systemcircuit/runs";
+
+/// SystemCircuit CLI argument parser (`sc`).
+#[derive(Debug, Parser)]
+#[command(name = "sc", version, about = "SystemCircuit causal observability CLI")]
+pub struct Cli {
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Supported `sc` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Print CLI and contract schema version metadata as deterministic JSON.
+    Version,
+
+    /// Import an OTLP/JSON trace bundle or pre-built GraphSnapshot into the local run store.
+    Import {
+        /// Path to the OTLP/JSON bundle or GraphSnapshot JSON file.
+        bundle: PathBuf,
+        /// Safe unique run identifier (`[A-Za-z0-9._-]`).
+        #[arg(long)]
+        run: String,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+        /// Optional source revision (e.g. Git commit SHA) override.
+        #[arg(long)]
+        source_revision: Option<String>,
+        /// Optional workload identifier override.
+        #[arg(long)]
+        workload_id: Option<String>,
+    },
+
+    /// Print the stored GraphSnapshot, critical-path PathResult, and AttributionReport as JSON.
+    Graph {
+        /// Run identifier in the local run store.
+        #[arg(long)]
+        run: String,
+        /// Optional trace identifier (defaults to the first trace in deterministic order).
+        #[arg(long)]
+        trace: Option<String>,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+    },
+
+    /// Verify SHA-256 run integrity and export the verified bundle to a destination directory.
+    Export {
+        /// Run identifier in the local run store.
+        #[arg(long)]
+        run: String,
+        /// Destination directory for the verified run bundle.
+        #[arg(long)]
+        out: PathBuf,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+    },
+
+    /// Generate a standalone, zero-CDN, XSS-safe HTML+SVG local explorer for a stored trace.
+    View {
+        /// Run identifier in the local run store.
+        #[arg(long)]
+        run: String,
+        /// Optional trace identifier (defaults to the first trace in deterministic order).
+        #[arg(long)]
+        trace: Option<String>,
+        /// Output HTML file path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+    },
+}
+
+/// Version metadata emitted by `sc version`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionOutput {
+    /// CLI package version.
+    pub cli_version: String,
+    /// Contract schema version (currently `"1.0.0"`).
+    pub schema_version: String,
+}
+
+/// Summary JSON emitted by `sc import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOutput {
+    /// Contract schema version.
+    pub schema_version: String,
+    /// Run identifier stored in the run store.
+    pub run_id: String,
+    /// Effective source revision recorded in `manifest.json`.
+    pub source_revision: String,
+    /// Effective workload identifier recorded in `manifest.json`.
+    pub workload_id: String,
+    /// Deterministically sorted list of imported trace identifiers.
+    pub trace_ids: Vec<String>,
+    /// Map of relative artifact paths to SHA-256 digests recorded in `manifest.json`.
+    pub manifest_artifacts: BTreeMap<String, String>,
+    /// Aggregated non-fatal warnings across all imported traces (never hidden).
+    pub warnings: Vec<GraphWarning>,
+}
+
+/// Composite JSON emitted by `sc graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphOutput {
+    /// Contract schema version.
+    pub schema_version: String,
+    /// Run identifier.
+    pub run_id: String,
+    /// Selected trace identifier.
+    pub trace_id: String,
+    /// Stored execution graph snapshot.
+    pub graph: GraphSnapshot,
+    /// Deterministic critical-path and slack analysis result.
+    pub critical_path: PathResult,
+    /// Deterministic zero-double-counting operation attribution report.
+    pub attribution: AttributionReport,
+}
+
+/// Summary JSON emitted by `sc view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewOutput {
+    /// Contract schema version.
+    pub schema_version: String,
+    /// Run identifier.
+    pub run_id: String,
+    /// Selected trace identifier.
+    pub trace_id: String,
+    /// Output HTML file path.
+    pub output_path: String,
+    /// Number of UTF-8 bytes written to the output HTML file.
+    pub bytes_written: usize,
+    /// `true` if the rendered trace is lower-bound only (incomplete or clock skew suspected).
+    pub is_lower_bound_only: bool,
+    /// Number of warnings rendered in the explorer.
+    pub warning_count: usize,
+}
+
+/// Executes a parsed [`Cli`] command and returns canonical deterministic JSON for stdout.
+pub fn execute(cli: Cli) -> Result<String, ContractError> {
+    match cli.command {
+        Commands::Version => {
+            let output = VersionOutput {
+                cli_version: env!("CARGO_PKG_VERSION").to_owned(),
+                schema_version: SCHEMA_VERSION_V1.to_owned(),
+            };
+            to_canonical_json_string(&output)
+        }
+        Commands::Import {
+            bundle,
+            run,
+            store,
+            source_revision,
+            workload_id,
+        } => {
+            let output = cmd_import(
+                &bundle,
+                &run,
+                &store,
+                source_revision.as_deref(),
+                workload_id.as_deref(),
+            )?;
+            to_canonical_json_string(&output)
+        }
+        Commands::Graph { run, trace, store } => {
+            let output = cmd_graph(&run, trace.as_deref(), &store)?;
+            to_canonical_json_string(&output)
+        }
+        Commands::Export { run, out, store } => {
+            let manifest = cmd_export(&run, &out, &store)?;
+            to_canonical_json_string(&manifest)
+        }
+        Commands::View {
+            run,
+            trace,
+            out,
+            store,
+        } => {
+            let output = cmd_view(&run, trace.as_deref(), &out, &store)?;
+            to_canonical_json_string(&output)
+        }
+    }
+}
+
+/// Parses CLI arguments from an iterator and executes the requested subcommand.
+pub fn execute_from<I, T>(args: I) -> Result<String, ContractError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let cli =
+        Cli::try_parse_from(args).map_err(|err| ContractError::Validation(err.to_string()))?;
+    execute(cli)
+}
+
+/// Imports an OTLP/JSON bundle or pre-built [`GraphSnapshot`] into `store_dir`,
+/// running critical-path and attribution analysis for every trace.
+pub fn cmd_import(
+    bundle_path: &Path,
+    run_id: &str,
+    store_dir: &Path,
+    source_revision: Option<&str>,
+    workload_id: Option<&str>,
+) -> Result<ImportOutput, ContractError> {
+    validate_safe_id(run_id)?;
+
+    let raw_bytes = read_bounded_bundle(bundle_path, DEFAULT_MAX_PAYLOAD_BYTES)?;
+    let (mut snapshots, effective_rev, effective_workload) =
+        parse_and_build_snapshots(&raw_bytes, run_id, source_revision, workload_id)?;
+
+    if snapshots.is_empty() {
+        return Err(ContractError::Validation(
+            "bundle produced zero traces".to_owned(),
+        ));
+    }
+
+    snapshots.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));
+
+    let mut analyzed: Vec<(GraphSnapshot, PathResult, AttributionReport)> =
+        Vec::with_capacity(snapshots.len());
+    let mut trace_ids = Vec::with_capacity(snapshots.len());
+    let mut warnings: Vec<GraphWarning> = Vec::new();
+
+    for snapshot in snapshots {
+        validate_safe_id(&snapshot.trace_id)?;
+        let path_result = critical_path(&snapshot, None)?;
+        let attribution = attribute_trace(&snapshot, &path_result)?;
+        warnings.extend(path_result.warnings.iter().cloned());
+        trace_ids.push(snapshot.trace_id.clone());
+        analyzed.push((snapshot, path_result, attribution));
+    }
+
+    dedup_and_sort_warnings(&mut warnings);
+
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    store.init_run(run_id, &effective_rev, &effective_workload)?;
+    store.write_raw_artifact(run_id, "traces/input.json", &raw_bytes)?;
+
+    for (snapshot, path_result, attribution) in &analyzed {
+        let tid = &snapshot.trace_id;
+        store.write_json_artifact(run_id, &format!("graphs/{tid}.json"), snapshot)?;
+        store.write_json_artifact(run_id, &format!("analysis/{tid}.path.json"), path_result)?;
+        store.write_json_artifact(
+            run_id,
+            &format!("analysis/{tid}.attribution.json"),
+            attribution,
+        )?;
+    }
+
+    let manifest = store.read_manifest(run_id)?;
+    Ok(ImportOutput {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        run_id: manifest.run_id,
+        source_revision: manifest.source_revision,
+        workload_id: manifest.workload_id,
+        trace_ids,
+        manifest_artifacts: manifest.artifacts,
+        warnings,
+    })
+}
+
+/// Loads stored graph, critical-path, and attribution artifacts for a run/trace.
+pub fn cmd_graph(
+    run_id: &str,
+    trace_id: Option<&str>,
+    store_dir: &Path,
+) -> Result<GraphOutput, ContractError> {
+    validate_safe_id(run_id)?;
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    let manifest = store.read_manifest(run_id)?;
+    let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
+
+    let graph: GraphSnapshot =
+        store.read_json_artifact(run_id, &format!("graphs/{resolved_trace}.json"))?;
+    let path_result: PathResult =
+        store.read_json_artifact(run_id, &format!("analysis/{resolved_trace}.path.json"))?;
+    let attribution: AttributionReport = store.read_json_artifact(
+        run_id,
+        &format!("analysis/{resolved_trace}.attribution.json"),
+    )?;
+
+    Ok(GraphOutput {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        run_id: run_id.to_owned(),
+        trace_id: resolved_trace,
+        graph,
+        critical_path: path_result,
+        attribution,
+    })
+}
+
+/// Verifies run SHA-256 integrity and exports the verified bundle to `out_dir`.
+pub fn cmd_export(
+    run_id: &str,
+    out_dir: &Path,
+    store_dir: &Path,
+) -> Result<RunManifest, ContractError> {
+    validate_safe_id(run_id)?;
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    store.export_run(run_id, out_dir)
+}
+
+/// Generates a standalone, XSS-safe HTML+SVG local explorer file for a stored trace.
+pub fn cmd_view(
+    run_id: &str,
+    trace_id: Option<&str>,
+    out_html_path: &Path,
+    store_dir: &Path,
+) -> Result<ViewOutput, ContractError> {
+    validate_safe_id(run_id)?;
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    let manifest = store.read_manifest(run_id)?;
+    let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
+
+    let graph: GraphSnapshot =
+        store.read_json_artifact(run_id, &format!("graphs/{resolved_trace}.json"))?;
+    let path_result: PathResult =
+        store.read_json_artifact(run_id, &format!("analysis/{resolved_trace}.path.json"))?;
+    let attribution: AttributionReport = store.read_json_artifact(
+        run_id,
+        &format!("analysis/{resolved_trace}.attribution.json"),
+    )?;
+
+    let html = explorer::render_html(&manifest, &graph, &path_result, &attribution);
+
+    if let Some(parent) = out_html_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| {
+                ContractError::Validation(format!(
+                    "failed to create output directory '{}': {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+
+    fs::write(out_html_path, html.as_bytes()).map_err(|err| {
+        ContractError::Validation(format!(
+            "failed to write explorer HTML '{}': {err}",
+            out_html_path.display()
+        ))
+    })?;
+
+    Ok(ViewOutput {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        run_id: run_id.to_owned(),
+        trace_id: resolved_trace,
+        output_path: out_html_path.display().to_string(),
+        bytes_written: html.len(),
+        is_lower_bound_only: path_result.is_lower_bound_only,
+        warning_count: path_result.warnings.len(),
+    })
+}
+
+fn read_bounded_bundle(path: &Path, max_bytes: usize) -> Result<Vec<u8>, ContractError> {
+    let meta = fs::metadata(path).map_err(|err| {
+        ContractError::Validation(format!("failed to stat bundle '{}': {err}", path.display()))
+    })?;
+    let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if meta.len() > max_u64 {
+        return Err(ContractError::LimitExceeded(format!(
+            "bundle '{}' size ({} bytes) exceeds maximum allowed ({max_bytes} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+    fs::read(path).map_err(|err| {
+        ContractError::Validation(format!("failed to read bundle '{}': {err}", path.display()))
+    })
+}
+
+fn parse_and_build_snapshots(
+    raw_bytes: &[u8],
+    run_id: &str,
+    source_revision: Option<&str>,
+    workload_id: Option<&str>,
+) -> Result<(Vec<GraphSnapshot>, String, String), ContractError> {
+    let value: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|err| {
+        ContractError::Serialization(format!("failed to parse input JSON bundle: {err}"))
+    })?;
+
+    let obj = value.as_object().ok_or_else(|| {
+        ContractError::Validation("input JSON bundle must be a JSON object".to_owned())
+    })?;
+
+    if obj.contains_key("resourceSpans") {
+        let effective_rev = source_revision.unwrap_or("unknown").to_owned();
+        let effective_workload = workload_id.unwrap_or("unknown").to_owned();
+        let policy = IngestPolicy {
+            run_id: run_id.to_owned(),
+            source_revision: effective_rev.clone(),
+            workload_id: effective_workload.clone(),
+            ..IngestPolicy::default()
+        };
+        let normalized = normalize_with_policy(raw_bytes, &policy)?;
+        let graph_policy = GraphPolicy::from_run(&normalized);
+        let built = build_run_graphs(&normalized, &graph_policy)?;
+        let snapshots = built.into_iter().map(|g| g.snapshot).collect();
+        return Ok((snapshots, effective_rev, effective_workload));
+    }
+
+    if obj.contains_key("nodes") && obj.contains_key("edges") && obj.contains_key("trace_id") {
+        let mut snapshot: GraphSnapshot = serde_json::from_slice(raw_bytes).map_err(|err| {
+            ContractError::Serialization(format!("failed to parse GraphSnapshot JSON: {err}"))
+        })?;
+        validate_prebuilt_snapshot(&snapshot)?;
+
+        run_id.clone_into(&mut snapshot.run_id);
+        if let Some(rev) = source_revision {
+            rev.clone_into(&mut snapshot.source_revision);
+        } else if snapshot.source_revision.trim().is_empty() {
+            "unknown".clone_into(&mut snapshot.source_revision);
+        }
+        if let Some(wl) = workload_id {
+            wl.clone_into(&mut snapshot.workload_id);
+        } else if snapshot.workload_id.trim().is_empty() {
+            "unknown".clone_into(&mut snapshot.workload_id);
+        }
+
+        let effective_rev = snapshot.source_revision.clone();
+        let effective_workload = snapshot.workload_id.clone();
+        return Ok((vec![snapshot], effective_rev, effective_workload));
+    }
+
+    Err(ContractError::Validation(
+        "unrecognized bundle format: expected OTLP/JSON ('resourceSpans') or GraphSnapshot ('nodes', 'edges', 'trace_id')".to_owned(),
+    ))
+}
+
+fn validate_prebuilt_snapshot(snapshot: &GraphSnapshot) -> Result<(), ContractError> {
+    if snapshot.schema_version != SCHEMA_VERSION_V1 {
+        return Err(ContractError::Validation(format!(
+            "unsupported GraphSnapshot schema_version: '{}'",
+            snapshot.schema_version
+        )));
+    }
+    validate_safe_id(&snapshot.trace_id)?;
+    if snapshot.nodes.is_empty() {
+        return Err(ContractError::Validation(
+            "GraphSnapshot must contain at least one node".to_owned(),
+        ));
+    }
+    for node in &snapshot.nodes {
+        let computed = checked_duration_ns(node.start_utc_ns, node.end_utc_ns)?;
+        if node.duration_ns != computed {
+            return Err(ContractError::Validation(format!(
+                "node '{}' duration_ns ({}) does not match end_utc_ns - start_utc_ns ({computed})",
+                node.id, node.duration_ns
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_trace_id(
+    manifest: &RunManifest,
+    requested: Option<&str>,
+) -> Result<String, ContractError> {
+    if let Some(trace_id) = requested {
+        validate_safe_id(trace_id)?;
+        let expected_key = format!("graphs/{trace_id}.json");
+        if !manifest.artifacts.contains_key(&expected_key) {
+            return Err(ContractError::Validation(format!(
+                "trace '{trace_id}' not found in run '{}'",
+                manifest.run_id
+            )));
+        }
+        return Ok(trace_id.to_owned());
+    }
+
+    for key in manifest.artifacts.keys() {
+        if let Some(rest) = key.strip_prefix("graphs/") {
+            if let Some(trace_id) = rest.strip_suffix(".json") {
+                validate_safe_id(trace_id)?;
+                return Ok(trace_id.to_owned());
+            }
+        }
+    }
+
+    Err(ContractError::Validation(format!(
+        "no graph artifacts found in run '{}'",
+        manifest.run_id
+    )))
+}
+
+fn dedup_and_sort_warnings(warnings: &mut Vec<GraphWarning>) {
+    warnings.sort_by(|a, b| {
+        (&a.code, &a.message, &a.node_ids).cmp(&(&b.code, &b.message, &b.node_ids))
+    });
+    warnings.dedup();
+}
+
+fn to_canonical_json_string<T: Serialize>(value: &T) -> Result<String, ContractError> {
+    let bytes = canonical_json_bytes(value)?;
+    String::from_utf8(bytes).map_err(|err| {
+        ContractError::Serialization(format!("canonical JSON was not valid UTF-8: {err}"))
+    })
+}

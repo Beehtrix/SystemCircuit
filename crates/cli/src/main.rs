@@ -2,29 +2,21 @@
 
 #![forbid(unsafe_code)]
 
-use clap::{Parser, Subcommand};
+use std::process::ExitCode;
 
-#[derive(Debug, Parser)]
-#[command(name = "sc", version, about = "SystemCircuit causal observability CLI")]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
+use clap::Parser;
+use systemcircuit_cli::{execute, Cli};
 
-#[derive(Debug, Subcommand)]
-enum Commands {
-    /// Print schema and CLI version metadata.
-    Version,
-}
-
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        Commands::Version => {
-            println!(
-                "{{\"cli_version\":\"{}\",\"schema_version\":\"v1\"}}",
-                env!("CARGO_PKG_VERSION")
-            );
+    match execute(cli) {
+        Ok(json_stdout) => {
+            println!("{json_stdout}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
         }
     }
 }

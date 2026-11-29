@@ -12,7 +12,14 @@ name = "sc"
 path = "src/main.rs"
 
 [dependencies]
+systemcircuit-analysis = { path = "../analysis" }
+systemcircuit-contracts = { path = "../contracts" }
+systemcircuit-graph = { path = "../graph" }
+systemcircuit-ingest = { path = "../ingest" }
+systemcircuit-store = { path = "../store" }
 clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

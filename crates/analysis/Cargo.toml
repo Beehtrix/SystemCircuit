@@ -8,6 +8,14 @@ rust-version.workspace = true
 description = "Critical path, slack, attribution, and cross-version comparison analysis"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+systemcircuit-contracts = { path = "../contracts" }
+systemcircuit-graph = { path = "../graph" }
+thiserror.workspace = true
+
+[dev-dependencies]
+systemcircuit-ingest = { path = "../ingest" }
 
 [lints]
 workspace = true
