@@ -16,6 +16,7 @@ systemcircuit-analysis = { path = "../analysis" }
 systemcircuit-contracts = { path = "../contracts" }
 systemcircuit-graph = { path = "../graph" }
 systemcircuit-ingest = { path = "../ingest" }
+systemcircuit-simulation = { path = "../simulation" }
 systemcircuit-store = { path = "../store" }
 clap = { workspace = true }
 serde = { workspace = true }

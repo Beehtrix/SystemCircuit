@@ -1268,6 +1268,7 @@ dependencies = [
  "systemcircuit-contracts",
  "systemcircuit-graph",
  "systemcircuit-ingest",
+ "systemcircuit-simulation",
  "systemcircuit-store",
 ]
 
@@ -1321,10 +1322,31 @@ version = "0.1.0-alpha.0"
 [[package]]
 name = "systemcircuit-server"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "systemcircuit-analysis",
+ "systemcircuit-contracts",
+ "systemcircuit-simulation",
+ "systemcircuit-store",
+ "tokio",
+ "tower",
+]
 
 [[package]]
 name = "systemcircuit-simulation"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "systemcircuit-analysis",
+ "systemcircuit-contracts",
+ "systemcircuit-graph",
+ "systemcircuit-ingest",
+ "thiserror",
+]
 
 [[package]]
 name = "systemcircuit-store"

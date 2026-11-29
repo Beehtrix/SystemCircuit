@@ -10,8 +10,9 @@ use std::fmt::Write as _;
 
 use systemcircuit_analysis::{AttributionReport, NodeTiming, PathResult};
 use systemcircuit_contracts::{
-    ClockQuality, CompletenessStatus, ConfidenceClass, EdgeType, EvidenceClass, EvidenceRecord,
-    GraphNode, GraphSnapshot, NodeStatus,
+    ClockQuality, ComparisonNodeStatus, ComparisonReport, CompletenessStatus, ConfidenceClass,
+    EdgeType, EvidenceClass, EvidenceRecord, GraphNode, GraphSnapshot, LatencyDistributionNs,
+    NodeStatus, SimulationResult,
 };
 use systemcircuit_store::RunManifest;
 
@@ -37,6 +38,38 @@ fn format_ms(ns: u64) -> String {
     let ms = ns / 1_000_000;
     let thousandths = (ns % 1_000_000) / 1_000;
     format!("{ms}.{thousandths:03} ms")
+}
+
+/// Formats a signed nanosecond delta deterministically as `[+|-]<ms>.<us3> ms`.
+fn format_signed_ms(ns: i64) -> String {
+    let abs = ns.unsigned_abs();
+    let formatted = format_ms(abs);
+    match ns.cmp(&0) {
+        std::cmp::Ordering::Greater => format!("+{formatted}"),
+        std::cmp::Ordering::Less => format!("-{formatted}"),
+        std::cmp::Ordering::Equal => formatted,
+    }
+}
+
+fn comparison_status_label(status: ComparisonNodeStatus) -> (&'static str, &'static str) {
+    match status {
+        ComparisonNodeStatus::Matched => ("matched", "badge-ok"),
+        ComparisonNodeStatus::BaselineOnly => ("baseline_only", "badge-warn"),
+        ComparisonNodeStatus::CandidateOnly => ("candidate_only", "badge-warn"),
+        ComparisonNodeStatus::Unmatched => ("unmatched", "badge-danger"),
+    }
+}
+
+fn format_dist_summary(dist: Option<&LatencyDistributionNs>) -> String {
+    match dist {
+        Some(d) => format!(
+            "p50={} / p95={} (n={})",
+            format_ms(d.p50_ns),
+            format_ms(d.p95_ns),
+            d.sample_count
+        ),
+        None => "n/a".to_owned(),
+    }
 }
 
 /// Formats basis points (`0..=10_000`) as a deterministic percentage string (e.g. `70.00%`).
@@ -133,6 +166,20 @@ pub fn render_html(
     path: &PathResult,
     attribution: &AttributionReport,
 ) -> String {
+    render_html_with_overlays(manifest, graph, path, attribution, None, None)
+}
+
+/// Renders a standalone, zero-CDN, XSS-safe HTML+SVG local explorer document for a trace,
+/// optionally embedding a fixed-DAG [`SimulationResult`] what-if panel (with mandatory
+/// `SIMULATED` caveats and assumptions) and/or a side-by-side [`ComparisonReport`] panel.
+pub fn render_html_with_overlays(
+    manifest: &RunManifest,
+    graph: &GraphSnapshot,
+    path: &PathResult,
+    attribution: &AttributionReport,
+    simulation: Option<&SimulationResult>,
+    comparison: Option<&ComparisonReport>,
+) -> String {
     let mut out = String::with_capacity(16 * 1024);
 
     let title = format!(
@@ -158,6 +205,12 @@ pub fn render_html(
 
     render_header(&mut out, manifest, graph, path);
     render_lower_bound_banner(&mut out, path);
+    if let Some(sim) = simulation {
+        render_simulation_section(&mut out, sim);
+    }
+    if let Some(cmp) = comparison {
+        render_comparison_section(&mut out, cmp);
+    }
     render_kpi_cards(&mut out, graph, path);
     render_waterfall_section(&mut out, graph, path);
     render_attribution_section(&mut out, attribution);
@@ -173,6 +226,247 @@ pub fn render_html(
     );
 
     out
+}
+
+fn render_simulation_section(out: &mut String, sim: &SimulationResult) {
+    let (comp_text, comp_cls) = completeness_label(sim.completeness);
+    let switched_label = if sim.path_switched {
+        "Yes (bottleneck shifted)"
+    } else {
+        "No (unchanged)"
+    };
+
+    let _ = writeln!(
+        out,
+        "<section class=\"panel panel-simulated\">\n\
+           <div class=\"banner-simulated\" role=\"alert\">\n\
+             <strong>SIMULATED \u{2014} Fixed-DAG Conditional Estimate (Not a Causal Guarantee)</strong>\n\
+             <div class=\"muted\">Provenance: <code>{}</code> &bull; Request ID: <code>{}</code> &bull; Completeness: <span class=\"badge {comp_cls}\">{}</span></div>\n\
+           </div>\n\
+           <div class=\"kpi-grid\">\n\
+             <div class=\"kpi-card\">\n\
+               <div class=\"kpi-label\">Baseline Critical Path</div>\n\
+               <div class=\"kpi-value\">{}</div>\n\
+               <div class=\"kpi-sub\">{} ns</div>\n\
+             </div>\n\
+             <div class=\"kpi-card kpi-simulated\">\n\
+               <div class=\"kpi-label\">Simulated Critical Path</div>\n\
+               <div class=\"kpi-value\">{}</div>\n\
+               <div class=\"kpi-sub\">{} ns</div>\n\
+             </div>\n\
+             <div class=\"kpi-card\">\n\
+               <div class=\"kpi-label\">Predicted Savings</div>\n\
+               <div class=\"kpi-value\">{}</div>\n\
+               <div class=\"kpi-sub\">{} ns</div>\n\
+             </div>\n\
+             <div class=\"kpi-card\">\n\
+               <div class=\"kpi-label\">Path Switched</div>\n\
+               <div class=\"kpi-value\">{}</div>\n\
+               <div class=\"kpi-sub\">Baseline: <code>{}</code> &rarr; Simulated: <code>{}</code></div>\n\
+             </div>\n\
+           </div>",
+        escape_html(evidence_class_label(sim.provenance)),
+        escape_html(&sim.request_id),
+        escape_html(comp_text),
+        format_ms(sim.baseline_critical_path_ns),
+        sim.baseline_critical_path_ns,
+        format_ms(sim.simulated_critical_path_ns),
+        sim.simulated_critical_path_ns,
+        format_signed_ms(sim.predicted_savings_ns),
+        sim.predicted_savings_ns,
+        escape_html(switched_label),
+        escape_html(&sim.baseline_critical_nodes.join(" -> ")),
+        escape_html(&sim.simulated_critical_nodes.join(" -> ")),
+    );
+
+    let _ = writeln!(out, "<h3>Fixed-DAG Modeling Assumptions</h3>");
+    if sim.assumptions.is_empty() {
+        let _ = writeln!(out, "<p class=\"muted\">No assumptions recorded.</p>");
+    } else {
+        let _ = writeln!(out, "<ul class=\"assumptions-list\">");
+        for assumption in &sim.assumptions {
+            let _ = writeln!(out, "<li>{}</li>", escape_html(assumption));
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+
+    if !sim.warnings.is_empty() {
+        let _ = writeln!(
+            out,
+            "<h3>Simulation Warnings ({})</h3>\n<ul class=\"warning-list\">",
+            sim.warnings.len()
+        );
+        for w in &sim.warnings {
+            let nodes_str = if w.node_ids.is_empty() {
+                "none".to_owned()
+            } else {
+                w.node_ids.join(", ")
+            };
+            let _ = writeln!(
+                out,
+                "<li class=\"warning-item\">\n\
+                   <span class=\"badge badge-danger\">{}</span>\n\
+                   <span class=\"warning-msg\">{}</span>\n\
+                   <div class=\"muted\">Affected nodes: <code>{}</code></div>\n\
+                 </li>",
+                escape_html(&w.code),
+                escape_html(&w.message),
+                escape_html(&nodes_str),
+            );
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+
+    let _ = writeln!(out, "</section>");
+}
+
+fn render_comparison_section(out: &mut String, cmp: &ComparisonReport) {
+    let (comp_text, comp_cls) = completeness_label(cmp.completeness);
+
+    let _ = writeln!(
+        out,
+        "<section class=\"panel\">\n\
+           <div class=\"panel-head\">\n\
+             <h2>Baseline vs Candidate Comparison</h2>\n\
+             <div class=\"badges\">\n\
+               <span class=\"badge badge-ok\">provenance: {}</span>\n\
+               <span class=\"badge {comp_cls}\">completeness: {}</span>\n\
+             </div>\n\
+           </div>\n\
+           <div class=\"meta-grid\">\n\
+             <span><strong>Report:</strong> <code>{}</code></span>\n\
+             <span><strong>Baseline:</strong> <code>{}</code> (<code>{}</code>)</span>\n\
+             <span><strong>Candidate:</strong> <code>{}</code> (<code>{}</code>)</span>\n\
+             <span><strong>Workload:</strong> <code>{}</code></span>\n\
+             <span><strong>Scenario:</strong> <code>{}</code></span>\n\
+           </div>\n\
+           <div class=\"meta-grid\" style=\"margin-top:8px;\">\n\
+             <span><strong>Matched Success (Base vs Cand):</strong> <code>{}</code> vs <code>{}</code></span>\n\
+             <span><strong>All Outcomes (Base vs Cand):</strong> <code>{}</code> vs <code>{}</code></span>\n\
+           </div>",
+        escape_html(evidence_class_label(cmp.provenance)),
+        escape_html(comp_text),
+        escape_html(&cmp.report_id),
+        escape_html(&cmp.baseline_run_id),
+        escape_html(&cmp.baseline_revision),
+        escape_html(&cmp.candidate_run_id),
+        escape_html(&cmp.candidate_revision),
+        escape_html(&cmp.workload_id),
+        escape_html(&cmp.scenario_id),
+        escape_html(&format_dist_summary(cmp.matched_success_baseline.as_ref())),
+        escape_html(&format_dist_summary(cmp.matched_success_candidate.as_ref())),
+        escape_html(&format_dist_summary(cmp.all_outcomes_baseline.as_ref())),
+        escape_html(&format_dist_summary(cmp.all_outcomes_candidate.as_ref())),
+    );
+
+    if !cmp.warnings.is_empty() {
+        let _ = writeln!(
+            out,
+            "<h3>Comparison &amp; Outcome Stratification Warnings ({})</h3>\n<ul class=\"warning-list\">",
+            cmp.warnings.len()
+        );
+        for w in &cmp.warnings {
+            let nodes_str = if w.node_ids.is_empty() {
+                "none".to_owned()
+            } else {
+                w.node_ids.join(", ")
+            };
+            let _ = writeln!(
+                out,
+                "<li class=\"warning-item\">\n\
+                   <span class=\"badge badge-danger\">{}</span>\n\
+                   <span class=\"warning-msg\">{}</span>\n\
+                   <div class=\"muted\">Affected operations/nodes: <code>{}</code></div>\n\
+                 </li>",
+                escape_html(&w.code),
+                escape_html(&w.message),
+                escape_html(&nodes_str),
+            );
+        }
+        let _ = writeln!(out, "</ul>");
+    }
+
+    if !cmp.unmatched_baseline_operations.is_empty()
+        || !cmp.unmatched_candidate_operations.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "<div class=\"meta-grid\" style=\"margin-top:10px;\">\n\
+               <span><strong>Unmatched Baseline Ops:</strong> <code>{}</code></span>\n\
+               <span><strong>Unmatched Candidate Ops:</strong> <code>{}</code></span>\n\
+             </div>",
+            escape_html(&if cmp.unmatched_baseline_operations.is_empty() {
+                "none".to_owned()
+            } else {
+                cmp.unmatched_baseline_operations.join(", ")
+            }),
+            escape_html(&if cmp.unmatched_candidate_operations.is_empty() {
+                "none".to_owned()
+            } else {
+                cmp.unmatched_candidate_operations.join(", ")
+            }),
+        );
+    }
+
+    render_comparison_table(out, cmp);
+    let _ = writeln!(out, "</section>");
+}
+
+fn render_comparison_table(out: &mut String, cmp: &ComparisonReport) {
+    let _ = writeln!(
+        out,
+        "<h3>Side-by-Side Operation Comparison</h3>\n\
+         <div class=\"table-wrap\">\n\
+         <table>\n\
+           <thead>\n\
+             <tr>\n\
+               <th>Operation</th>\n\
+               <th>Status</th>\n\
+               <th>Confidence</th>\n\
+               <th>Baseline (Excl)</th>\n\
+               <th>Candidate (Excl)</th>\n\
+               <th>Delta p50</th>\n\
+               <th>Delta p95</th>\n\
+             </tr>\n\
+           </thead>\n\
+           <tbody>"
+    );
+
+    for op in &cmp.operation_comparisons {
+        let (status_text, status_cls) = comparison_status_label(op.status);
+        let delta_p50_text = op
+            .delta_p50_ns
+            .map_or_else(|| "n/a".to_owned(), format_signed_ms);
+        let delta_p95_text = op
+            .delta_p95_ns
+            .map_or_else(|| "n/a".to_owned(), format_signed_ms);
+        let _ = writeln!(
+            out,
+            "<tr>\n\
+               <td><code>{}</code></td>\n\
+               <td><span class=\"badge {status_cls}\">{}</span></td>\n\
+               <td><code>{}</code></td>\n\
+               <td>{}</td>\n\
+               <td>{}</td>\n\
+               <td><code>{}</code></td>\n\
+               <td><code>{}</code></td>\n\
+             </tr>",
+            escape_html(&op.canonical_operation_id),
+            escape_html(status_text),
+            escape_html(confidence_label(op.confidence)),
+            escape_html(&format_dist_summary(op.baseline_exclusive_ns.as_ref())),
+            escape_html(&format_dist_summary(op.candidate_exclusive_ns.as_ref())),
+            escape_html(&delta_p50_text),
+            escape_html(&delta_p95_text),
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "  </tbody>\n\
+         </table>\n\
+         </div>"
+    );
 }
 
 fn render_header(
@@ -813,6 +1107,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 .badge-warn { background: #451a03; color: #fcd34d; border: 1px solid #d97706; }
 .badge-danger { background: #4c0519; color: #fda4af; border: 1px solid #e11d48; }
 .banner-warning { background: #450a0a; border: 1px solid #ef4444; color: #fecaca; border-radius: 8px; padding: 14px 18px; font-size: 0.92rem; }
+.panel-simulated { border-color: #d97706; }
+.banner-simulated { background: #451a03; border: 1px solid #f59e0b; color: #fef3c7; border-radius: 6px; padding: 12px 16px; margin-bottom: 12px; font-size: 0.92rem; }
+.kpi-simulated { border-color: #f59e0b; }
+.assumptions-list { margin: 6px 0 12px 20px; padding: 0; font-size: 0.86rem; color: #cbd5e1; display: flex; flex-direction: column; gap: 6px; }
 .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .kpi-card { background: #0f172a; border: 1px solid #1e293b; border-radius: 8px; padding: 14px 16px; }
 .kpi-critical { border-color: #e11d48; }

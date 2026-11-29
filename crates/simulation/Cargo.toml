@@ -8,6 +8,15 @@ rust-version.workspace = true
 description = "Bounded deterministic fixed-DAG counterfactual replay simulation"
 
 [dependencies]
+serde.workspace = true
+serde_json.workspace = true
+systemcircuit-analysis = { path = "../analysis" }
+systemcircuit-contracts = { path = "../contracts" }
+thiserror.workspace = true
+
+[dev-dependencies]
+systemcircuit-graph = { path = "../graph" }
+systemcircuit-ingest = { path = "../ingest" }
 
 [lints]
 workspace = true

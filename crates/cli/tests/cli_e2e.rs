@@ -9,7 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use systemcircuit_cli::{GraphOutput, ImportOutput, VersionOutput, ViewOutput};
 use systemcircuit_contracts::{
-    ComparisonNodeStatus, ComparisonReport, EvidenceClass, GraphSnapshot, SCHEMA_VERSION_V1,
+    ComparisonNodeStatus, ComparisonReport, EvidenceClass, GraphSnapshot, GraphWarning,
+    SimulationResult, SCHEMA_VERSION_V1,
+};
+use systemcircuit_simulation::{
+    PrunedGraphView, WARNING_SIMULATION_PATH_SWITCHED, WARNING_SIMULATION_ZERO_SAVINGS,
 };
 use systemcircuit_store::RunManifest;
 
@@ -599,4 +603,246 @@ fn e2e_compare_csharp_and_rust_gold_runs_validates_against_schema() {
         payment.delta_p50_ns,
         Some(i64::try_from(i128::from(cand_payment_p50) - i128::from(base_payment_p50)).unwrap())
     );
+}
+
+#[test]
+fn e2e_simulate_on_worked_example() {
+    let tmp = TempTestDir::new("simulate");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+    let fixture = workspace_root().join("fixtures/synthetic/worked_example.json");
+
+    run_sc_ok(&[
+        "import",
+        fixture.to_str().unwrap(),
+        "--run",
+        "worked-sim-01",
+        "--store",
+        store_str,
+    ]);
+
+    // 1. sc simulate branch_a -> 30ms => 70ms critical path, path_switched = true
+    let branch_a_stdout = run_sc_ok(&[
+        "simulate",
+        "--run",
+        "worked-sim-01",
+        "--node",
+        "branch_a",
+        "--duration-ms",
+        "30",
+        "--store",
+        store_str,
+    ]);
+    let branch_a_stdout_2 = run_sc_ok(&[
+        "simulate",
+        "--run",
+        "worked-sim-01",
+        "--node",
+        "branch_a",
+        "--duration-ms",
+        "30",
+        "--store",
+        store_str,
+    ]);
+    assert_eq!(
+        branch_a_stdout, branch_a_stdout_2,
+        "sc simulate must be deterministic"
+    );
+
+    let sim_a: SimulationResult =
+        serde_json::from_slice(&branch_a_stdout).expect("parse SimulationResult for branch_a");
+    assert_eq!(sim_a.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(sim_a.provenance, EvidenceClass::Simulated);
+    assert_eq!(sim_a.baseline_critical_path_ns, 100_000_000);
+    assert_eq!(sim_a.simulated_critical_path_ns, 70_000_000);
+    assert_eq!(sim_a.predicted_savings_ns, 30_000_000);
+    assert!(sim_a.path_switched);
+    assert!(
+        !sim_a.assumptions.is_empty(),
+        "expected explicit fixed-DAG modeling assumptions"
+    );
+    assert!(sim_a
+        .warnings
+        .iter()
+        .any(|w| w.code == WARNING_SIMULATION_PATH_SWITCHED));
+
+    // 2. sc simulate branch_b -> 10ms => 100ms critical path (0 savings, off critical path)
+    let noncritical_stdout = run_sc_ok(&[
+        "simulate",
+        "--run",
+        "worked-sim-01",
+        "--node",
+        "branch_b",
+        "--duration-ms",
+        "10",
+        "--store",
+        store_str,
+    ]);
+    let sim_b: SimulationResult =
+        serde_json::from_slice(&noncritical_stdout).expect("parse SimulationResult for branch_b");
+    assert_eq!(sim_b.provenance, EvidenceClass::Simulated);
+    assert_eq!(sim_b.baseline_critical_path_ns, 100_000_000);
+    assert_eq!(sim_b.simulated_critical_path_ns, 100_000_000);
+    assert_eq!(sim_b.predicted_savings_ns, 0);
+    assert!(!sim_b.path_switched);
+    assert!(sim_b
+        .warnings
+        .iter()
+        .any(|w| w.code == WARNING_SIMULATION_ZERO_SAVINGS));
+}
+
+#[test]
+fn e2e_prune_on_worked_example() {
+    let tmp = TempTestDir::new("prune");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+    let fixture = workspace_root().join("fixtures/synthetic/worked_example.json");
+
+    run_sc_ok(&[
+        "import",
+        fixture.to_str().unwrap(),
+        "--run",
+        "worked-prune-01",
+        "--store",
+        store_str,
+    ]);
+
+    // sc prune --min-share-bps 5000 collapses branch_b while preserving critical path & conservation
+    let prune_stdout = run_sc_ok(&[
+        "prune",
+        "--run",
+        "worked-prune-01",
+        "--min-share-bps",
+        "5000",
+        "--store",
+        store_str,
+    ]);
+    let pruned: PrunedGraphView =
+        serde_json::from_slice(&prune_stdout).expect("parse PrunedGraphView");
+    assert_eq!(pruned.min_share_bps, 5000);
+    assert_eq!(pruned.original_critical_path_ns, 100_000_000);
+    assert_eq!(pruned.original_total_exclusive_ns, 140_000_000);
+    assert_eq!(
+        pruned.retained_plus_collapsed_exclusive_ns,
+        pruned.original_total_exclusive_ns
+    );
+    assert!(pruned.retained_node_ids.contains(&"root_setup".to_owned()));
+    assert!(pruned.retained_node_ids.contains(&"branch_a".to_owned()));
+    assert!(pruned
+        .retained_node_ids
+        .contains(&"root_join_final".to_owned()));
+    assert_eq!(pruned.collapsed_groups.len(), 1);
+    assert_eq!(
+        pruned.collapsed_groups[0].member_node_ids,
+        vec!["branch_b".to_owned()]
+    );
+    assert_eq!(pruned.collapsed_groups[0].omitted_exclusive_ns, 40_000_000);
+}
+
+#[test]
+fn e2e_view_with_simulation_and_compare_renders_caveats_and_escapes_xss() {
+    let tmp = TempTestDir::new("view-sim-compare");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+    let sim_path = tmp.path().join("sim.json");
+    let cmp_path = tmp.path().join("compare.json");
+    let html_path = tmp.path().join("explorer_overlays.html");
+
+    let csharp = workspace_root().join("fixtures/migration/traces/csharp-order-gold.otlp.json");
+    let rust = workspace_root().join("fixtures/migration/traces/rust-order-gold.otlp.json");
+    let mapping = workspace_root().join("fixtures/migration/operation-mapping.v1.json");
+    let worked = workspace_root().join("fixtures/synthetic/worked_example.json");
+
+    for (fixture, run_id, rev) in [
+        (&worked, "worked-view-01", "worked-rev-01"),
+        (&csharp, "csharp-view-01", "csharp-rev-01"),
+        (&rust, "rust-view-01", "rust-rev-01"),
+    ] {
+        run_sc_ok(&[
+            "import",
+            fixture.to_str().unwrap(),
+            "--run",
+            run_id,
+            "--store",
+            store_str,
+            "--source-revision",
+            rev,
+            "--workload-id",
+            "order-gold-workload",
+        ]);
+    }
+
+    let sim_stdout = run_sc_ok(&[
+        "simulate",
+        "--run",
+        "worked-view-01",
+        "--node",
+        "branch_a",
+        "--duration-ms",
+        "30",
+        "--store",
+        store_str,
+    ]);
+    let mut sim_res: SimulationResult =
+        serde_json::from_slice(&sim_stdout).expect("parse SimulationResult");
+    sim_res
+        .assumptions
+        .push("Untrusted assumption <script>alert('sim-xss')</script>".to_owned());
+    fs::write(&sim_path, serde_json::to_vec_pretty(&sim_res).unwrap()).expect("write sim.json");
+
+    let cmp_stdout = run_sc_ok(&[
+        "compare",
+        "--baseline",
+        "csharp-view-01",
+        "--candidate",
+        "rust-view-01",
+        "--mapping",
+        mapping.to_str().unwrap(),
+        "--store",
+        store_str,
+    ]);
+    let mut cmp_report: ComparisonReport =
+        serde_json::from_slice(&cmp_stdout).expect("parse ComparisonReport");
+    cmp_report.warnings.push(GraphWarning {
+        code: "OUTCOME_STRATIFICATION_ERRORS".to_owned(),
+        message: "Outcome stratification warning <script>alert('cmp-xss')</script>".to_owned(),
+        node_ids: vec!["order.payment".to_owned()],
+    });
+    fs::write(&cmp_path, serde_json::to_vec_pretty(&cmp_report).unwrap())
+        .expect("write compare.json");
+
+    run_sc_ok(&[
+        "view",
+        "--run",
+        "worked-view-01",
+        "--out",
+        html_path.to_str().unwrap(),
+        "--simulation",
+        sim_path.to_str().unwrap(),
+        "--compare",
+        cmp_path.to_str().unwrap(),
+        "--store",
+        store_str,
+    ]);
+
+    let html = fs::read_to_string(&html_path).expect("read generated HTML");
+
+    assert!(
+        html.contains("SIMULATED \u{2014} Fixed-DAG Conditional Estimate (Not a Causal Guarantee)")
+    );
+    assert!(html.contains("Fixed-DAG Modeling Assumptions"));
+    assert!(html.contains("70.000 ms"));
+    assert!(html.contains("+30.000 ms"));
+    assert!(html.contains("Yes (bottleneck shifted)"));
+
+    assert!(html.contains("Baseline vs Candidate Comparison"));
+    assert!(html.contains("Side-by-Side Operation Comparison"));
+    assert!(html.contains("OUTCOME_STRATIFICATION_ERRORS"));
+    assert!(html.contains("order.payment"));
+    assert!(html.contains("matched"));
+
+    assert!(!html.contains("<script>alert('sim-xss')</script>"));
+    assert!(!html.contains("<script>alert('cmp-xss')</script>"));
+    assert!(html.contains("&lt;script&gt;alert(&#x27;sim-xss&#x27;)&lt;/script&gt;"));
+    assert!(html.contains("&lt;script&gt;alert(&#x27;cmp-xss&#x27;)&lt;/script&gt;"));
 }

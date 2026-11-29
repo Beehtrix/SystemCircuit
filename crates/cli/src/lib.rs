@@ -17,10 +17,11 @@ use systemcircuit_analysis::{
 };
 use systemcircuit_contracts::{
     canonical_json_bytes, checked_duration_ns, ComparisonReport, ContractError, GraphSnapshot,
-    GraphWarning, SCHEMA_VERSION_V1,
+    GraphWarning, NodeDurationOverride, SimulationRequest, SimulationResult, SCHEMA_VERSION_V1,
 };
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{normalize_with_policy, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
+use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
 
 /// Default local run store directory when `--store` is omitted.
@@ -96,6 +97,12 @@ pub enum Commands {
         /// Output HTML file path.
         #[arg(long)]
         out: PathBuf,
+        /// Optional path to a ComparisonReport JSON file to embed a side-by-side comparison panel.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+        /// Optional path to a SimulationResult JSON file to embed a what-if simulation panel.
+        #[arg(long)]
+        simulation: Option<PathBuf>,
         /// Local run store root directory.
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
         store: PathBuf,
@@ -112,6 +119,41 @@ pub enum Commands {
         /// Optional path to a JSON operation mapping file.
         #[arg(long)]
         mapping: Option<PathBuf>,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+    },
+
+    /// Run a bounded deterministic fixed-DAG counterfactual simulation on a stored trace.
+    Simulate {
+        /// Run identifier in the local run store.
+        #[arg(long)]
+        run: String,
+        /// Optional trace identifier (defaults to the first trace in deterministic order).
+        #[arg(long)]
+        trace: Option<String>,
+        /// Target node identifier to override.
+        #[arg(long)]
+        node: String,
+        /// Hypothetical target duration in milliseconds.
+        #[arg(long)]
+        duration_ms: u64,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+    },
+
+    /// Compute a display-only pruned graph view collapsing low-impact non-critical nodes.
+    Prune {
+        /// Run identifier in the local run store.
+        #[arg(long)]
+        run: String,
+        /// Optional trace identifier (defaults to the first trace in deterministic order).
+        #[arg(long)]
+        trace: Option<String>,
+        /// Minimum exclusive-duration share in basis points (0..=10000) to retain a node.
+        #[arg(long)]
+        min_share_bps: u32,
         /// Local run store root directory.
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
         store: PathBuf,
@@ -220,9 +262,18 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             run,
             trace,
             out,
+            compare,
+            simulation,
             store,
         } => {
-            let output = cmd_view(&run, trace.as_deref(), &out, &store)?;
+            let output = cmd_view(
+                &run,
+                trace.as_deref(),
+                &out,
+                compare.as_deref(),
+                simulation.as_deref(),
+                &store,
+            )?;
             to_canonical_json_string(&output)
         }
         Commands::Compare {
@@ -233,6 +284,25 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
         } => {
             let report = cmd_compare(&baseline, &candidate, mapping.as_deref(), &store)?;
             to_canonical_json_string(&report)
+        }
+        Commands::Simulate {
+            run,
+            trace,
+            node,
+            duration_ms,
+            store,
+        } => {
+            let result = cmd_simulate(&run, trace.as_deref(), &node, duration_ms, &store)?;
+            to_canonical_json_string(&result)
+        }
+        Commands::Prune {
+            run,
+            trace,
+            min_share_bps,
+            store,
+        } => {
+            let view = cmd_prune(&run, trace.as_deref(), min_share_bps, &store)?;
+            to_canonical_json_string(&view)
         }
     }
 }
@@ -355,11 +425,14 @@ pub fn cmd_export(
     store.export_run(run_id, out_dir)
 }
 
-/// Generates a standalone, XSS-safe HTML+SVG local explorer file for a stored trace.
+/// Generates a standalone, XSS-safe HTML+SVG local explorer file for a stored trace,
+/// optionally embedding a [`ComparisonReport`] and/or [`SimulationResult`] overlay.
 pub fn cmd_view(
     run_id: &str,
     trace_id: Option<&str>,
     out_html_path: &Path,
+    compare_path: Option<&Path>,
+    simulation_path: Option<&Path>,
     store_dir: &Path,
 ) -> Result<ViewOutput, ContractError> {
     validate_safe_id(run_id)?;
@@ -376,7 +449,42 @@ pub fn cmd_view(
         &format!("analysis/{resolved_trace}.attribution.json"),
     )?;
 
-    let html = explorer::render_html(&manifest, &graph, &path_result, &attribution);
+    let comparison: Option<ComparisonReport> = match compare_path {
+        Some(path) => {
+            let raw = read_bounded_bundle(path, DEFAULT_MAX_PAYLOAD_BYTES)?;
+            let parsed: ComparisonReport = serde_json::from_slice(&raw).map_err(|err| {
+                ContractError::Serialization(format!(
+                    "failed to parse ComparisonReport JSON '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let simulation: Option<SimulationResult> = match simulation_path {
+        Some(path) => {
+            let raw = read_bounded_bundle(path, DEFAULT_MAX_PAYLOAD_BYTES)?;
+            let parsed: SimulationResult = serde_json::from_slice(&raw).map_err(|err| {
+                ContractError::Serialization(format!(
+                    "failed to parse SimulationResult JSON '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let html = explorer::render_html_with_overlays(
+        &manifest,
+        &graph,
+        &path_result,
+        &attribution,
+        simulation.as_ref(),
+        comparison.as_ref(),
+    );
 
     if let Some(parent) = out_html_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -405,6 +513,63 @@ pub fn cmd_view(
         is_lower_bound_only: path_result.is_lower_bound_only,
         warning_count: path_result.warnings.len(),
     })
+}
+
+/// Runs a bounded deterministic fixed-DAG counterfactual simulation against a stored trace,
+/// overriding `node_id` to `duration_ms` milliseconds.
+pub fn cmd_simulate(
+    run_id: &str,
+    trace_id: Option<&str>,
+    node_id: &str,
+    duration_ms: u64,
+    store_dir: &Path,
+) -> Result<SimulationResult, ContractError> {
+    validate_safe_id(run_id)?;
+    let target_duration_ns = duration_ms.checked_mul(1_000_000).ok_or_else(|| {
+        ContractError::ArithmeticOverflow(format!(
+            "duration_ms ({duration_ms}) overflows u64 nanoseconds"
+        ))
+    })?;
+
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    let manifest = store.read_manifest(run_id)?;
+    let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
+    let graph: GraphSnapshot =
+        store.read_json_artifact(run_id, &format!("graphs/{resolved_trace}.json"))?;
+
+    let request = SimulationRequest {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        request_id: format!("cli-sim-{run_id}-{resolved_trace}-{node_id}-{target_duration_ns}"),
+        run_id: graph.run_id.clone(),
+        trace_id: resolved_trace,
+        outcome_id: None,
+        overrides: vec![NodeDurationOverride {
+            node_id: node_id.to_owned(),
+            target_duration_ns,
+        }],
+    };
+
+    simulate(&graph, &request)
+}
+
+/// Computes a deterministic display-only [`PrunedGraphView`] for a stored trace.
+pub fn cmd_prune(
+    run_id: &str,
+    trace_id: Option<&str>,
+    min_share_bps: u32,
+    store_dir: &Path,
+) -> Result<PrunedGraphView, ContractError> {
+    validate_safe_id(run_id)?;
+    let store = LocalRunStore::create_or_open(store_dir)?;
+    let manifest = store.read_manifest(run_id)?;
+    let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
+
+    let graph: GraphSnapshot =
+        store.read_json_artifact(run_id, &format!("graphs/{resolved_trace}.json"))?;
+    let path_result: PathResult =
+        store.read_json_artifact(run_id, &format!("analysis/{resolved_trace}.path.json"))?;
+
+    prune_for_display(&graph, &path_result, min_share_bps)
 }
 
 /// Compares stored graphs of `baseline_run_id` and `candidate_run_id` using optional
