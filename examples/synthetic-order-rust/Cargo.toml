@@ -18,7 +18,12 @@ systemcircuit-sdk = { path = "../../crates/sdk" }
 
 [dev-dependencies]
 http-body-util = "0.1"
+systemcircuit-analysis = { path = "../../crates/analysis" }
+systemcircuit-contracts = { path = "../../crates/contracts" }
 systemcircuit-experiments = { path = "../../crates/experiments" }
+systemcircuit-graph = { path = "../../crates/graph" }
+systemcircuit-ingest = { path = "../../crates/ingest" }
+systemcircuit-store = { path = "../../crates/store" }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

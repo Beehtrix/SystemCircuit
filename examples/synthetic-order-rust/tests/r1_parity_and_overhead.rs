@@ -257,6 +257,7 @@ async fn execute_benchmark_run(
         broken_parity: false,
         inventory_delay_ms: 0,
         payment_delay_ms: 0,
+        ..OrderServiceConfig::default()
     });
 
     let mut otlp_layer: Option<OtlpJsonSpanLayer> = None;

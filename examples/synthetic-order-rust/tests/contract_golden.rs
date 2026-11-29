@@ -313,6 +313,7 @@ async fn parallel_inventory_and_payment_execute_concurrently() {
         broken_parity: false,
         inventory_delay_ms: 120,
         payment_delay_ms: 120,
+        ..OrderServiceConfig::default()
     });
 
     let body = serde_json::json!({
@@ -522,6 +523,7 @@ async fn otlp_json_layer_captures_real_gold_order_trace_and_writes_golden_bundle
         broken_parity: false,
         inventory_delay_ms: 15,
         payment_delay_ms: 20,
+        ..OrderServiceConfig::default()
     });
 
     let body = serde_json::json!({

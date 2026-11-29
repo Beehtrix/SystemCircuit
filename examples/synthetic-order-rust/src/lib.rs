@@ -53,6 +53,9 @@ pub struct OrderServiceConfig {
     pub inventory_delay_ms: u64,
     /// Simulated payment dependency latency in milliseconds.
     pub payment_delay_ms: u64,
+    /// When `true`, awaits `check_inventory` and `authorize_payment` sequentially (naive baseline);
+    /// when `false` (default), awaits them concurrently via `tokio::join!` (optimized candidate).
+    pub sequential_checks: bool,
 }
 
 impl OrderServiceConfig {
@@ -64,11 +67,14 @@ impl OrderServiceConfig {
             parse_env_u64("SYNTHETIC_INVENTORY_DELAY_MS").min(MAX_SIMULATED_DELAY_MS);
         let payment_delay_ms =
             parse_env_u64("SYNTHETIC_PAYMENT_DELAY_MS").min(MAX_SIMULATED_DELAY_MS);
+        let sequential_checks = std::env::var("SYNTHETIC_SEQUENTIAL_CHECKS")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
         Self {
             broken_parity,
             inventory_delay_ms,
             payment_delay_ms,
+            sequential_checks,
         }
     }
 }
@@ -275,10 +281,16 @@ async fn create_order_handler(
                 state.config.payment_delay_ms,
             );
 
-            let (inventory_result, payment_result) = tokio::join!(
-                check_inventory(&payload.items, inventory_delay_ms),
-                authorize_payment(pricing.total, payment_delay_ms),
-            );
+            let (inventory_result, payment_result) = if state.config.sequential_checks {
+                let inv = check_inventory(&payload.items, inventory_delay_ms).await;
+                let pay = authorize_payment(pricing.total, payment_delay_ms).await;
+                (inv, pay)
+            } else {
+                tokio::join!(
+                    check_inventory(&payload.items, inventory_delay_ms),
+                    authorize_payment(pricing.total, payment_delay_ms),
+                )
+            };
 
             inventory_result?;
             payment_result?;
