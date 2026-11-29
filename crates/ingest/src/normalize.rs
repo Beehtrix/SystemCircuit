@@ -7,7 +7,9 @@ use systemcircuit_contracts::{
     checked_duration_ns, sanitize_attributes, sha256_hex, ContractError, GraphWarning, NodeStatus,
 };
 
+use crate::gzip::maybe_gunzip;
 use crate::otlp::{ExportTraceServiceRequest, InstrumentationScope, KeyValue, OtlpLink, OtlpSpan};
+use crate::otlp_proto::decode_protobuf;
 use crate::policy::{IngestLimits, IngestPolicy};
 
 /// Warning code emitted when duplicate `(trace_id, span_id)` entries are deduplicated.
@@ -114,33 +116,131 @@ struct TraceBucket {
     candidates: Vec<SpanCandidate>,
 }
 
-/// Normalizes an offline OTLP/JSON bundle using [`IngestPolicy::default()`].
+/// Normalizes an offline OTLP/JSON bundle (raw or gzip-compressed) using [`IngestPolicy::default()`].
 pub fn normalize(bundle_bytes: &[u8]) -> Result<NormalizedRun, ContractError> {
     normalize_with_policy(bundle_bytes, &IngestPolicy::default())
 }
 
-/// Normalizes an offline OTLP/JSON bundle under an explicit [`IngestPolicy`].
+/// Normalizes an offline OTLP/JSON bundle (raw or gzip-compressed) under an explicit [`IngestPolicy`].
 ///
-/// Enforces payload size, trace count, span count, attribute count/length, and link count limits;
-/// validates IDs and checked non-negative span durations; strips sensitive and non-allowlisted
-/// attributes via [`systemcircuit_contracts::sanitize_attributes`]; and deterministically
-/// deduplicates exact `(trace_id, span_id)` collisions.
+/// Enforces payload size, gzip decompression-ratio cap, trace count, span count, attribute
+/// count/length, and link count limits; validates IDs and checked non-negative span durations;
+/// strips sensitive and non-allowlisted attributes via
+/// [`systemcircuit_contracts::sanitize_attributes`]; and deterministically deduplicates exact
+/// `(trace_id, span_id)` collisions.
 pub fn normalize_with_policy(
     bundle_bytes: &[u8],
     policy: &IngestPolicy,
 ) -> Result<NormalizedRun, ContractError> {
-    if bundle_bytes.len() > policy.limits.max_payload_bytes {
+    check_raw_payload_limit(bundle_bytes, policy)?;
+    let input_sha256 = sha256_hex(bundle_bytes);
+    let decompressed = maybe_gunzip(
+        bundle_bytes,
+        policy.limits.max_payload_bytes,
+        policy.limits.max_decompress_ratio,
+    )?;
+    let request: ExportTraceServiceRequest = serde_json::from_slice(&decompressed)
+        .map_err(|err| ContractError::Serialization(format!("invalid OTLP JSON payload: {err}")))?;
+    normalize_request(request, input_sha256, policy)
+}
+
+/// Normalizes a binary OTLP protobuf `ExportTraceServiceRequest` (raw or gzip-compressed) under
+/// an explicit [`IngestPolicy`].
+pub fn normalize_protobuf(
+    bytes: &[u8],
+    policy: &IngestPolicy,
+) -> Result<NormalizedRun, ContractError> {
+    check_raw_payload_limit(bytes, policy)?;
+    let input_sha256 = sha256_hex(bytes);
+    let decompressed = maybe_gunzip(
+        bytes,
+        policy.limits.max_payload_bytes,
+        policy.limits.max_decompress_ratio,
+    )?;
+    let request = decode_protobuf(&decompressed)?;
+    normalize_request(request, input_sha256, policy)
+}
+
+/// Normalizes an OTLP trace bundle by auto-detecting gzip compression and wire format
+/// (`application/json` vs `application/x-protobuf`).
+///
+/// When `content_type` is `Some(...)`, the media type is inspected (case-insensitive, ignoring
+/// parameters such as `; charset=utf-8`). When `content_type` is `None` or unrecognized, the
+/// decompressed payload is sniffed: leading JSON object syntax (`{`) selects OTLP/JSON, otherwise
+/// binary OTLP protobuf decoding is used.
+pub fn normalize_auto(
+    bytes: &[u8],
+    content_type: Option<&str>,
+    policy: &IngestPolicy,
+) -> Result<NormalizedRun, ContractError> {
+    check_raw_payload_limit(bytes, policy)?;
+    let input_sha256 = sha256_hex(bytes);
+    let decompressed = maybe_gunzip(
+        bytes,
+        policy.limits.max_payload_bytes,
+        policy.limits.max_decompress_ratio,
+    )?;
+
+    let request = match detect_wire_format(content_type, &decompressed) {
+        WireFormat::Json => serde_json::from_slice(&decompressed).map_err(|err| {
+            ContractError::Serialization(format!("invalid OTLP JSON payload: {err}"))
+        })?,
+        WireFormat::Protobuf => decode_protobuf(&decompressed)?,
+    };
+
+    normalize_request(request, input_sha256, policy)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    Json,
+    Protobuf,
+}
+
+fn detect_wire_format(content_type: Option<&str>, decompressed: &[u8]) -> WireFormat {
+    if let Some(ct) = content_type {
+        let media_type = ct.split(';').next().unwrap_or(ct).trim();
+        if media_type.eq_ignore_ascii_case("application/x-protobuf")
+            || media_type.eq_ignore_ascii_case("application/protobuf")
+            || media_type.to_ascii_lowercase().contains("protobuf")
+        {
+            return WireFormat::Protobuf;
+        }
+        if media_type.eq_ignore_ascii_case("application/json")
+            || media_type.to_ascii_lowercase().contains("json")
+        {
+            return WireFormat::Json;
+        }
+    }
+
+    if decompressed
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .copied()
+        == Some(b'{')
+    {
+        WireFormat::Json
+    } else {
+        WireFormat::Protobuf
+    }
+}
+
+fn check_raw_payload_limit(bytes: &[u8], policy: &IngestPolicy) -> Result<(), ContractError> {
+    if bytes.len() > policy.limits.max_payload_bytes {
         return Err(ContractError::LimitExceeded(format!(
             "OTLP payload size {} bytes exceeds max_payload_bytes ({})",
-            bundle_bytes.len(),
+            bytes.len(),
             policy.limits.max_payload_bytes
         )));
     }
+    Ok(())
+}
 
-    let input_sha256 = sha256_hex(bundle_bytes);
-    let request: ExportTraceServiceRequest = serde_json::from_slice(bundle_bytes)
-        .map_err(|err| ContractError::Serialization(format!("invalid OTLP JSON payload: {err}")))?;
-
+fn normalize_request(
+    request: ExportTraceServiceRequest,
+    input_sha256: String,
+    policy: &IngestPolicy,
+) -> Result<NormalizedRun, ContractError> {
     let allowlist = policy.allowlist_refs();
     let mut trace_buckets: BTreeMap<String, TraceBucket> = BTreeMap::new();
     let mut total_spans_seen: usize = 0;

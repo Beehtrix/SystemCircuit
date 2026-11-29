@@ -10,6 +10,9 @@ description = "Localhost-only HTTP API server for SystemCircuit explorer and que
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }
 systemcircuit-contracts = { path = "../contracts" }
+systemcircuit-experiments = { path = "../experiments" }
+systemcircuit-graph = { path = "../graph" }
+systemcircuit-ingest = { path = "../ingest" }
 systemcircuit-simulation = { path = "../simulation" }
 systemcircuit-store = { path = "../store" }
 axum = { workspace = true }
@@ -18,7 +21,9 @@ serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 http-body-util = "0.1"
+prost = { workspace = true }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

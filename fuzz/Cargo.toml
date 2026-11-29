@@ -1,0 +1,30 @@
+[package]
+name = "systemcircuit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+serde_json = "1.0"
+systemcircuit-contracts = { path = "../crates/contracts" }
+systemcircuit-ingest = { path = "../crates/ingest" }
+
+[[bin]]
+name = "fuzz_ingest_otlp"
+path = "fuzz_targets/fuzz_ingest_otlp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_contracts_json"
+path = "fuzz_targets/fuzz_contracts_json.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

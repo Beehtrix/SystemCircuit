@@ -28,8 +28,26 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  supply-chain:
+    name: Supply-chain license, advisory, and SBOM gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
+      - name: Generate CycloneDX SBOM
+        run: |
+          cargo install cargo-cyclonedx --locked
+          cargo cyclonedx --format json --override-filename systemcircuit-sbom
+      - uses: actions/upload-artifact@v4
+        with:
+          name: systemcircuit-sbom
+          path: "**/systemcircuit-sbom*.json"
+
   dotnet:
-    name: .NET synthetic reference app and tests
+    name: .NET synthetic reference app and SDK tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,12 +55,26 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Build and test C# synthetic Order API
-        if: hashFiles('examples/synthetic-order-csharp/**/*.csproj') != ''
         run: |
           dotnet build examples/synthetic-order-csharp --configuration Release
           dotnet test examples/synthetic-order-csharp --configuration Release --no-build
       - name: Build and test .NET SDK
-        if: hashFiles('sdk/dotnet/**/*.csproj') != ''
         run: |
           dotnet build sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release
           dotnet test sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release --no-build
+
+  ui:
+    name: React + @xyflow/react explorer build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck and build
+        run: npm run build

@@ -319,3 +319,125 @@ fn detects_tampered_and_missing_artifacts() {
         .expect_err("missing artifact must fail integrity check");
     assert!(matches!(missing_err, ContractError::Validation(_)));
 }
+
+#[test]
+fn rejects_windows_reserved_device_names() {
+    let reserved = [
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "NUL",
+        "nul",
+        "CON.json",
+        "AUX.json",
+        "nul.txt",
+        "COM1",
+        "com9",
+        "com4.log",
+        "LPT1",
+        "LPT9",
+        "lpt3.tar.gz",
+    ];
+
+    for bad in reserved {
+        let err = validate_safe_id(bad).unwrap_err();
+        assert!(
+            matches!(err, ContractError::Validation(_)),
+            "expected Validation error for Windows reserved name '{bad}', got {err:?}"
+        );
+    }
+
+    // Non-reserved names sharing prefixes should still be allowed.
+    for allowed in [
+        "console",
+        "auxiliary",
+        "nullable",
+        "COM10",
+        "LPT0",
+        "my-con",
+    ] {
+        assert!(
+            validate_safe_id(allowed).is_ok(),
+            "expected '{allowed}' to be accepted"
+        );
+    }
+
+    let tmp = TempDir::new("win-reserved");
+    let store = LocalRunStore::create_or_open(tmp.path().join("runs")).expect("open store");
+    for bad_run in ["CON", "NUL", "AUX.json", "COM1", "LPT9"] {
+        assert!(matches!(
+            store.init_run(bad_run, "rev", "wl"),
+            Err(ContractError::Validation(_))
+        ));
+    }
+
+    store
+        .init_run("safe-run-win", "rev", "wl")
+        .expect("init safe run");
+    for bad_rel in [
+        "CON.json",
+        "traces/AUX.json",
+        "traces/nul.txt",
+        "COM1/trace.json",
+        "LPT9",
+    ] {
+        assert!(
+            matches!(
+                store.write_raw_artifact("safe-run-win", bad_rel, b"{}"),
+                Err(ContractError::Validation(_))
+            ),
+            "expected write_raw_artifact to reject '{bad_rel}'"
+        );
+    }
+}
+
+#[test]
+fn delete_run_and_enforce_retention_work_deterministically() {
+    let tmp = TempDir::new("retention");
+    let store = LocalRunStore::create_or_open(tmp.path().join("runs")).expect("open store");
+
+    // Initialize 4 runs with explicit distinct created_at_utc timestamps so ordering is tested
+    // across both timestamp differences and deterministic run_id tie-breaking.
+    let runs_spec = [
+        ("run-04", "2026-11-29T10:00:03Z"),
+        ("run-02", "2026-11-29T10:00:01Z"),
+        ("run-01", "2026-11-29T10:00:01Z"), // same timestamp as run-02; tie-break by run_id
+        ("run-03", "2026-11-29T10:00:02Z"),
+    ];
+    for (run_id, created_at) in runs_spec {
+        let mut manifest = store
+            .init_run(run_id, "rev-1", "wl-1")
+            .expect("init retention run");
+        manifest.created_at_utc = created_at.to_owned();
+        let manifest_path = store.root().join(run_id).join(MANIFEST_FILENAME);
+        let bytes = canonical_json_bytes(&manifest).expect("canonical manifest");
+        fs::write(&manifest_path, bytes).expect("rewrite manifest timestamp");
+    }
+
+    // No-op when max_runs >= current count.
+    let none_deleted = store.enforce_retention(4).expect("retention no-op");
+    assert_eq!(none_deleted, Vec::<String>::new());
+
+    // Keep 2 newest runs (run-03 and run-04); oldest two (run-01 then run-02) must be deleted.
+    let deleted = store.enforce_retention(2).expect("enforce retention to 2");
+    assert_eq!(deleted, vec!["run-01", "run-02"]);
+    assert_eq!(
+        store.list_runs().expect("list runs"),
+        vec!["run-03", "run-04"]
+    );
+
+    // Direct delete_run removes run-03.
+    store.delete_run("run-03").expect("delete run-03");
+    assert_eq!(store.list_runs().expect("list runs"), vec!["run-04"]);
+
+    // Deleting missing or invalid run ID fails with Validation error.
+    assert!(matches!(
+        store.delete_run("run-03"),
+        Err(ContractError::Validation(_))
+    ));
+    assert!(matches!(
+        store.delete_run("../escape"),
+        Err(ContractError::Validation(_))
+    ));
+}

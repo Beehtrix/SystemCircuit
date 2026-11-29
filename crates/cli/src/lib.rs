@@ -7,6 +7,7 @@ pub mod explorer;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,8 +25,12 @@ use systemcircuit_contracts::{
 use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{normalize_with_policy, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
+use systemcircuit_server::{serve as serve_http, validate_bind_addr, ServerConfig};
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
+
+/// Default bind address for `sc serve` (loopback-only by default).
+pub const DEFAULT_SERVE_BIND: &str = "127.0.0.1:8090";
 
 /// Default local run store directory when `--store` is omitted.
 pub const DEFAULT_STORE_DIR: &str = ".systemcircuit/runs";
@@ -167,6 +172,19 @@ pub enum Commands {
         /// Experiment action (`plan` or `run`).
         #[command(subcommand)]
         action: ExperimentCommands,
+    },
+
+    /// Start the localhost-only HTTP v1 API and live OTLP/HTTP receiver server.
+    Serve {
+        /// Socket address to bind the HTTP listener to (loopback-only by default).
+        #[arg(long, default_value = DEFAULT_SERVE_BIND)]
+        bind: String,
+        /// Local run store root directory.
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: PathBuf,
+        /// Explicit opt-in required to bind to a non-loopback address.
+        #[arg(long, default_value_t = false)]
+        allow_non_loopback: bool,
     },
 }
 
@@ -398,6 +416,14 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
                 to_canonical_json_string(&run_out)
             }
         },
+        Commands::Serve {
+            bind,
+            store,
+            allow_non_loopback,
+        } => {
+            cmd_serve(&bind, &store, allow_non_loopback)?;
+            Ok("{}".to_owned())
+        }
     }
 }
 
@@ -486,6 +512,7 @@ pub fn cmd_graph(
 ) -> Result<GraphOutput, ContractError> {
     validate_safe_id(run_id)?;
     let store = LocalRunStore::create_or_open(store_dir)?;
+    store.verify_run_integrity(run_id)?;
     let manifest = store.read_manifest(run_id)?;
     let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
 
@@ -531,6 +558,7 @@ pub fn cmd_view(
 ) -> Result<ViewOutput, ContractError> {
     validate_safe_id(run_id)?;
     let store = LocalRunStore::create_or_open(store_dir)?;
+    store.verify_run_integrity(run_id)?;
     let manifest = store.read_manifest(run_id)?;
     let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
 
@@ -626,6 +654,7 @@ pub fn cmd_simulate(
     })?;
 
     let store = LocalRunStore::create_or_open(store_dir)?;
+    store.verify_run_integrity(run_id)?;
     let manifest = store.read_manifest(run_id)?;
     let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
     let graph: GraphSnapshot =
@@ -655,6 +684,7 @@ pub fn cmd_prune(
 ) -> Result<PrunedGraphView, ContractError> {
     validate_safe_id(run_id)?;
     let store = LocalRunStore::create_or_open(store_dir)?;
+    store.verify_run_integrity(run_id)?;
     let manifest = store.read_manifest(run_id)?;
     let resolved_trace = resolve_trace_id(&manifest, trace_id)?;
 
@@ -696,6 +726,7 @@ fn load_run_snapshots(
     store: &LocalRunStore,
     run_id: &str,
 ) -> Result<Vec<GraphSnapshot>, ContractError> {
+    store.verify_run_integrity(run_id)?;
     let manifest = store.read_manifest(run_id)?;
     let mut snapshots = Vec::new();
     for key in manifest.artifacts.keys() {
@@ -950,6 +981,32 @@ fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Starts the localhost-only HTTP v1 API and live OTLP/HTTP receiver server.
+///
+/// Fails closed with [`ContractError::PermissionDenied`] if `bind` is non-loopback and
+/// `allow_non_loopback` is `false`.
+pub fn cmd_serve(
+    bind: &str,
+    store_dir: &Path,
+    allow_non_loopback: bool,
+) -> Result<(), ContractError> {
+    let bind_addr: SocketAddr = bind.parse().map_err(|err| {
+        ContractError::Validation(format!("invalid --bind socket address '{bind}': {err}"))
+    })?;
+
+    let config = ServerConfig {
+        bind_addr,
+        store_root: store_dir.to_path_buf(),
+        allow_non_loopback,
+    };
+    validate_bind_addr(&config)?;
+
+    let runtime = tokio::runtime::Runtime::new().map_err(|err| {
+        ContractError::Validation(format!("failed to initialize Tokio runtime: {err}"))
+    })?;
+    runtime.block_on(serve_http(config))
 }
 
 fn to_canonical_json_string<T: Serialize>(value: &T) -> Result<String, ContractError> {

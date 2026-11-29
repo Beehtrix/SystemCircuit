@@ -1,0 +1,42 @@
+# SystemCircuit cargo-deny policy (ADR-0006)
+# Enforces permissive SPDX licenses, zero AI/LLM runtime crates, and advisory checks.
+
+[graph]
+all-features = false
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "MIT-0",
+    "BSL-1.0",
+    "CC0-1.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = [
+    { name = "async-openai", reason = "Zero AI/LLM runtime dependency policy (ADR-0006)" },
+    { name = "ort", reason = "Zero AI/ML runtime dependency policy (ADR-0006)" },
+    { name = "candle-core", reason = "Zero AI/ML runtime dependency policy (ADR-0006)" },
+    { name = "tch", reason = "Zero AI/ML runtime dependency policy (ADR-0006)" },
+    { name = "reqwest", reason = "Keep core/dev dependency tree offline without HTTP client bloat" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

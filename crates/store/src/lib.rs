@@ -25,10 +25,41 @@ pub const MANIFEST_FILENAME: &str = "manifest.json";
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Returns `true` if `stem` (case-insensitive) is a Windows reserved device filename.
+fn is_windows_reserved_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Validates that an identifier is safe for use as a single filesystem path component.
 ///
 /// Strictly rejects empty strings, `.`, `..` (anywhere in the identifier), `/`, `\`, NUL bytes,
-/// and any character outside ASCII `[A-Za-z0-9._-]`.
+/// Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`,
+/// case-insensitive, including with dot extensions such as `CON.json`), and any character outside
+/// ASCII `[A-Za-z0-9._-]`.
 pub fn validate_safe_id(id: &str) -> Result<(), ContractError> {
     if id.is_empty() {
         return Err(ContractError::Validation(
@@ -56,6 +87,12 @@ pub fn validate_safe_id(id: &str) -> Result<(), ContractError> {
     {
         return Err(ContractError::Validation(format!(
             "identifier contains disallowed characters (allowed: [A-Za-z0-9._-]): {id}"
+        )));
+    }
+    let stem = id.split('.').next().unwrap_or(id);
+    if is_windows_reserved_name(stem) {
+        return Err(ContractError::Validation(format!(
+            "identifier uses Windows reserved device name: {id}"
         )));
     }
     Ok(())
@@ -425,6 +462,55 @@ impl LocalRunStore {
         write_file_atomic(&dest_dir.join(MANIFEST_FILENAME), &manifest_bytes)?;
 
         Ok(manifest)
+    }
+
+    /// Deletes a run directory and all of its artifacts from this store.
+    pub fn delete_run(&self, run_id: &str) -> Result<(), ContractError> {
+        validate_safe_id(run_id)?;
+        let run_dir = self.run_dir(run_id);
+        if !run_dir.exists() {
+            return Err(ContractError::Validation(format!(
+                "run does not exist: {run_id}"
+            )));
+        }
+        fs::remove_dir_all(&run_dir).map_err(|err| {
+            ContractError::Validation(format!(
+                "failed to delete run '{run_id}' at '{}': {err}",
+                run_dir.display()
+            ))
+        })?;
+        Ok(())
+    }
+
+    /// Enforces a maximum retained run count by deterministically deleting the oldest runs
+    /// beyond `max_runs`, ordered by `(manifest.created_at_utc, run_id)` ascending.
+    ///
+    /// Returns the list of deleted run IDs in deletion order.
+    pub fn enforce_retention(&self, max_runs: usize) -> Result<Vec<String>, ContractError> {
+        let runs = self.list_runs()?;
+        if runs.len() <= max_runs {
+            return Ok(Vec::new());
+        }
+
+        let mut dated_runs: Vec<(String, String)> = Vec::with_capacity(runs.len());
+        for run_id in runs {
+            let created_at = self
+                .read_manifest(&run_id)
+                .map(|m| m.created_at_utc)
+                .unwrap_or_default();
+            dated_runs.push((created_at, run_id));
+        }
+
+        dated_runs.sort();
+
+        let delete_count = dated_runs.len() - max_runs;
+        let mut deleted = Vec::with_capacity(delete_count);
+        for (_, run_id) in dated_runs.into_iter().take(delete_count) {
+            self.delete_run(&run_id)?;
+            deleted.push(run_id);
+        }
+
+        Ok(deleted)
     }
 
     fn run_dir(&self, run_id: &str) -> PathBuf {

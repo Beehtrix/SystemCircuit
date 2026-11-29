@@ -984,3 +984,67 @@ fn e2e_experiment_plan_and_run_enforce_deny_by_default_policy() {
         );
     }
 }
+
+#[test]
+fn serve_rejects_non_loopback_bind_by_default_with_nonzero_exit() {
+    let tmp = TempTestDir::new("serve-guard");
+    let store_dir = tmp.path().join("store");
+
+    let out = run_sc(&[
+        "serve",
+        "--bind",
+        "0.0.0.0:8090",
+        "--store",
+        store_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve --bind 0.0.0.0:8090 MUST fail with nonzero exit code"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on bind error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("non-loopback") || stderr.contains("localhost"),
+        "stderr must explain localhost-only guard, got: {stderr}"
+    );
+}
+
+#[test]
+fn tampered_graph_artifact_is_rejected_by_sc_graph() {
+    let tmp = TempTestDir::new("tamper-read");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+    let fixture = workspace_root().join("fixtures/synthetic/worked_example.json");
+
+    run_sc_ok(&[
+        "import",
+        fixture.to_str().unwrap(),
+        "--run",
+        "tamper-run-01",
+        "--store",
+        store_str,
+    ]);
+
+    let graph_file = store_dir
+        .join("tamper-run-01")
+        .join("graphs")
+        .join("00000000000000000000000000000001.json");
+    let mut contents = fs::read_to_string(&graph_file).expect("read stored graph");
+    contents.push(' ');
+    fs::write(&graph_file, contents).expect("tamper stored graph");
+
+    let out = run_sc(&["graph", "--run", "tamper-run-01", "--store", store_str]);
+    assert!(
+        !out.status.success(),
+        "sc graph MUST fail with nonzero exit code when stored graph is tampered"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "stdout must be empty on tamper error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("integrity"),
+        "stderr must report integrity failure, got: {stderr}"
+    );
+}

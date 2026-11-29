@@ -29,9 +29,13 @@ tags:
   - name: Health
     description: Server liveness and contract schema version.
   - name: Runs
-    description: Read-only access to local SHA-256 verified runs, manifests, and execution graphs.
+    description: Read-only access to local SHA-256 verified runs, manifests, evidence, and execution graphs.
+  - name: Ingest
+    description: Bounded OTLP/HTTP trace ingestion (JSON, Protobuf, gzip) and async import jobs.
   - name: Analysis
     description: Cross-version run comparisons and fixed-DAG counterfactual simulations.
+  - name: Experiments
+    description: Deny-by-default experiment manifest planning and policy-gated execution.
 
 paths:
   /v1/health:
@@ -164,6 +168,195 @@ paths:
         '422':
           $ref: '#/components/responses/ApiError'
 
+  /v1/imports:
+    post:
+      operationId: postImport
+      tags: [Ingest]
+      summary: Submit an asynchronous OTLP trace import job
+      description: |
+        Accepts a bounded OTLP payload (JSON, Protobuf, or gzip-compressed), validates optional
+        `X-SystemCircuit-Run-Id`, deduplicates repeated requests with the same `Idempotency-Key`,
+        spawns an asynchronous ingest/analysis/store task, and returns `202 Accepted`.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Optional client-supplied key to deduplicate repeated import submissions.
+          schema:
+            type: string
+        - name: X-SystemCircuit-Run-Id
+          in: header
+          required: false
+          description: Optional safe run identifier (`[A-Za-z0-9._-]+`).
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._-]+$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+          application/x-protobuf:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '202':
+          description: Import job accepted (or existing job returned for duplicate Idempotency-Key).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportAcceptedResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '413':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/jobs/{job_id}:
+    get:
+      operationId: getImportJob
+      tags: [Ingest]
+      summary: Poll status of an asynchronous import job
+      parameters:
+        - $ref: '#/components/parameters/JobId'
+      responses:
+        '200':
+          description: Current import job state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportJob'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '404':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/evidence/{run_id}:
+    get:
+      operationId: getRunEvidence
+      tags: [Runs]
+      summary: Verify SHA-256 integrity of a stored run and return its manifest
+      description: |
+        Re-hashes every artifact listed in `manifest.json` and verifies it matches its recorded
+        SHA-256 digest. Returns `409 Conflict` if any artifact has been tampered with or is missing.
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: All run artifacts passed SHA-256 integrity verification.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvidenceResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '404':
+          $ref: '#/components/responses/ApiError'
+        '409':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/experiments/plans:
+    post:
+      operationId: postExperimentPlan
+      tags: [Experiments]
+      summary: Evaluate deny-by-default authorization policy for an ExperimentManifest
+      parameters:
+        - $ref: '#/components/parameters/NowUtc'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './experiment-manifest.v1.schema.json'
+      responses:
+        '200':
+          description: Deterministic authorization plan evaluation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExperimentPlanResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/experiments/{experiment_id}/execute:
+    post:
+      operationId: postExperimentExecute
+      tags: [Experiments]
+      summary: Strictly authorize and dry-run an ExperimentManifest
+      description: |
+        Enforces `manifest.experiment_id == experiment_id` and deny-by-default authorization.
+        Returns `403 Forbidden` for unapproved, expired, production, disallowed-environment,
+        or external-write manifests.
+      parameters:
+        - $ref: '#/components/parameters/ExperimentId'
+        - $ref: '#/components/parameters/NowUtc'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: './experiment-manifest.v1.schema.json'
+      responses:
+        '200':
+          description: Manifest authorized for dry-run execution.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExperimentExecuteResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '403':
+          $ref: '#/components/responses/ApiError'
+        '413':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/traces:
+    post:
+      operationId: postOtlpTraces
+      tags: [Ingest]
+      summary: Live OTLP/HTTP trace receiver (JSON or Protobuf, optional gzip)
+      description: |
+        Accepts standard OpenTelemetry OTLP/HTTP `ExportTraceServiceRequest` payloads
+        (`application/json` or `application/x-protobuf`, raw or gzip-compressed), enforces
+        `IngestLimits` including bounded gzip decompression-ratio caps, builds execution graphs
+        and analysis, and persists the run into `LocalRunStore`.
+      parameters:
+        - name: X-SystemCircuit-Run-Id
+          in: header
+          required: false
+          description: Optional safe run identifier (`[A-Za-z0-9._-]+`).
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._-]+$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+          application/x-protobuf:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: OTLP trace batch accepted and persisted.
+          headers:
+            x-systemcircuit-run-id:
+              description: Run identifier assigned to the persisted trace batch.
+              schema:
+                type: string
+                pattern: '^[A-Za-z0-9._-]+$'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OtlpTraceResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '413':
+          $ref: '#/components/responses/ApiError'
+
 components:
   parameters:
     RunId:
@@ -182,6 +375,30 @@ components:
       schema:
         type: string
         pattern: '^[A-Za-z0-9._-]+$'
+    JobId:
+      name: job_id
+      in: path
+      required: true
+      description: Safe import job identifier (`[A-Za-z0-9._-]+`).
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]+$'
+    ExperimentId:
+      name: experiment_id
+      in: path
+      required: true
+      description: Safe experiment identifier (`[A-Za-z0-9._-]+`).
+      schema:
+        type: string
+        pattern: '^[A-Za-z0-9._-]+$'
+    NowUtc:
+      name: now_utc
+      in: query
+      required: false
+      description: Optional UTC timestamp in RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`) for expiration evaluation.
+      schema:
+        type: string
+        format: date-time
 
   responses:
     ApiError:
@@ -439,6 +656,95 @@ components:
             type: string
             pattern: '^[0-9a-f]{64}$'
 
+    ImportJobStatus:
+      type: string
+      enum: [queued, succeeded, failed]
+
+    ImportAcceptedResponse:
+      type: object
+      required: [job_id, run_id, status]
+      properties:
+        job_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        status:
+          $ref: '#/components/schemas/ImportJobStatus'
+
+    ImportJob:
+      type: object
+      required: [job_id, run_id, status, trace_ids, error]
+      properties:
+        job_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        status:
+          $ref: '#/components/schemas/ImportJobStatus'
+        trace_ids:
+          type: array
+          items:
+            type: string
+            pattern: '^[A-Za-z0-9._-]+$'
+        error:
+          type: [string, 'null']
+
+    EvidenceResponse:
+      type: object
+      required: [run_id, integrity_verified, manifest]
+      properties:
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        integrity_verified:
+          type: boolean
+        manifest:
+          $ref: '#/components/schemas/RunManifest'
+
+    ExperimentPlanResponse:
+      type: object
+      required: [experiment_id, manifest_hash, authorized, denial_reason, environment]
+      properties:
+        experiment_id:
+          type: string
+        manifest_hash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        authorized:
+          type: boolean
+        denial_reason:
+          type: [string, 'null']
+        environment:
+          type: string
+
+    ExperimentExecuteResponse:
+      type: object
+      required: [experiment_id, status, manifest_hash, evidence_class]
+      properties:
+        experiment_id:
+          type: string
+        status:
+          type: string
+          example: authorized_dry_run
+        manifest_hash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        evidence_class:
+          type: string
+          enum: [experimental]
+
+    OtlpTraceResponse:
+      type: object
+      required: [partialSuccess]
+      properties:
+        partialSuccess:
+          type: object
+          additionalProperties: false
+
     ApiErrorBody:
       type: object
       required: [error, code]
@@ -452,9 +758,16 @@ components:
           enum:
             - INVALID_RUN_ID
             - INVALID_TRACE_ID
+            - INVALID_JOB_ID
+            - INVALID_EXPERIMENT_ID
+            - INVALID_HEADER
+            - EXPERIMENT_ID_MISMATCH
             - RUN_NOT_FOUND
             - TRACE_NOT_FOUND
+            - JOB_NOT_FOUND
             - NO_GRAPHS_FOUND
+            - INTEGRITY_FAILED
+            - TASK_JOIN_ERROR
             - VALIDATION_ERROR
             - UNSUPPORTED
             - ARITHMETIC_OVERFLOW

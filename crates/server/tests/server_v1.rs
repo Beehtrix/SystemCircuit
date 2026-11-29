@@ -2,22 +2,36 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use http_body_util::BodyExt;
+use prost::Message;
 use systemcircuit_analysis::{attribute_trace, critical_path};
 use systemcircuit_contracts::{
-    ComparisonReport, ContractError, EvidenceClass, GraphSnapshot, NodeDurationOverride,
-    SimulationRequest, SimulationResult, SCHEMA_VERSION_V1,
+    ComparisonReport, ContractError, EvidenceClass, ExperimentLimits, ExperimentManifest,
+    GraphSnapshot, NodeDurationOverride, SimulationRequest, SimulationResult, SCHEMA_VERSION_V1,
+};
+use systemcircuit_ingest::otlp_proto::{
+    AnyValue as ProtoAnyValue, ExportTraceServiceRequest as ProtoExportTraceServiceRequest,
+    InstrumentationScope as ProtoInstrumentationScope, KeyValue as ProtoKeyValue,
+    Resource as ProtoResource, ResourceSpans as ProtoResourceSpans, ScopeSpans as ProtoScopeSpans,
+    Span as ProtoSpan, Status as ProtoStatus,
 };
 use systemcircuit_server::{
-    build_router, validate_bind_addr, ApiErrorBody, ComparisonApiRequest, GraphDetailResponse,
-    HealthResponse, ListRunsResponse, ServerConfig, SimulationApiRequest,
+    build_router, validate_bind_addr, ApiErrorBody, ComparisonApiRequest, EvidenceResponse,
+    ExperimentExecuteResponse, ExperimentPlanResponse, GraphDetailResponse, HealthResponse,
+    ImportAcceptedResponse, ImportJob, ImportJobStatus, ListRunsResponse, OtlpTraceResponse,
+    ServerConfig, SimulationApiRequest, HEADER_IDEMPOTENCY_KEY, HEADER_RUN_ID,
 };
 use systemcircuit_simulation::WARNING_SIMULATION_PATH_SWITCHED;
 use systemcircuit_store::{LocalRunStore, RunManifest};
@@ -393,4 +407,466 @@ async fn rejects_path_traversal_ids_with_400_bad_request() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let err: ApiErrorBody = read_json_body(resp).await;
     assert_eq!(err.code, "INVALID_RUN_ID");
+}
+
+fn sample_otlp_json_bytes() -> Vec<u8> {
+    let fixture = workspace_root().join("fixtures/migration/traces/rust-order-gold.otlp.json");
+    fs::read(&fixture).expect("read rust-order-gold.otlp.json")
+}
+
+fn sample_gzipped_otlp_protobuf_bytes() -> Vec<u8> {
+    use systemcircuit_ingest::otlp_proto::any_value::Value as ProtoValue;
+
+    let trace_id = vec![
+        0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xab,
+        0xcd,
+    ];
+    let root_span_id = vec![0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+    let child_span_id = vec![0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18];
+
+    let req = ProtoExportTraceServiceRequest {
+        resource_spans: vec![ProtoResourceSpans {
+            resource: Some(ProtoResource {
+                attributes: vec![ProtoKeyValue {
+                    key: "service.name".to_owned(),
+                    value: Some(ProtoAnyValue {
+                        value: Some(ProtoValue::StringValue("proto-order-svc".to_owned())),
+                    }),
+                }],
+                dropped_attributes_count: 0,
+            }),
+            scope_spans: vec![ProtoScopeSpans {
+                scope: Some(ProtoInstrumentationScope {
+                    name: "systemcircuit-test".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    attributes: Vec::new(),
+                    dropped_attributes_count: 0,
+                }),
+                spans: vec![
+                    ProtoSpan {
+                        trace_id: trace_id.clone(),
+                        span_id: root_span_id.clone(),
+                        trace_state: String::new(),
+                        parent_span_id: Vec::new(),
+                        name: "order.create".to_owned(),
+                        kind: 2,
+                        start_time_unix_nano: 1_700_000_000_000_000_000,
+                        end_time_unix_nano: 1_700_000_000_050_000_000,
+                        attributes: Vec::new(),
+                        dropped_attributes_count: 0,
+                        links: Vec::new(),
+                        status: Some(ProtoStatus {
+                            message: String::new(),
+                            code: 1,
+                        }),
+                    },
+                    ProtoSpan {
+                        trace_id,
+                        span_id: child_span_id,
+                        trace_state: String::new(),
+                        parent_span_id: root_span_id,
+                        name: "order.payment".to_owned(),
+                        kind: 3,
+                        start_time_unix_nano: 1_700_000_000_010_000_000,
+                        end_time_unix_nano: 1_700_000_000_040_000_000,
+                        attributes: Vec::new(),
+                        dropped_attributes_count: 0,
+                        links: Vec::new(),
+                        status: Some(ProtoStatus {
+                            message: String::new(),
+                            code: 1,
+                        }),
+                    },
+                ],
+                schema_url: String::new(),
+            }],
+            schema_url: String::new(),
+        }],
+    };
+
+    let encoded_proto = req.encode_to_vec();
+    let mut gzip_writer = GzEncoder::new(Vec::new(), Compression::default());
+    gzip_writer.write_all(&encoded_proto).expect("gzip write");
+    gzip_writer.finish().expect("gzip finish")
+}
+
+fn sample_experiment_manifest(experiment_id: &str) -> ExperimentManifest {
+    ExperimentManifest {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        experiment_id: experiment_id.to_owned(),
+        approved: true,
+        target: "synthetic-order-rust".to_owned(),
+        action: "ab_benchmark_compare".to_owned(),
+        limits: ExperimentLimits {
+            max_duration_secs: 300,
+            max_cpu_millicores: Some(2000),
+            max_memory_bytes: Some(256 * 1024 * 1024),
+            max_error_rate_bps: 100,
+            allow_external_writes: false,
+        },
+        expires_at_utc: "2026-12-31T23:59:59Z".to_owned(),
+        rollback_plan: "Revert candidate revision and restore baseline".to_owned(),
+        owner: "perf-eng@example.com".to_owned(),
+        environment: "local".to_owned(),
+        hypothesis: "Candidate reduces p95 latency by >= 5ms".to_owned(),
+        provenance: EvidenceClass::Experimental,
+        artifact_hashes: BTreeMap::new(),
+    }
+}
+
+#[tokio::test]
+async fn async_imports_with_idempotency_key_and_job_polling() {
+    let tmp = TempTestDir::new("imports-jobs");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let app = build_router(store);
+    let payload = sample_otlp_json_bytes();
+
+    // 1. POST /v1/imports with Idempotency-Key & X-SystemCircuit-Run-Id
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/imports")
+                .header("content-type", "application/json")
+                .header(HEADER_IDEMPOTENCY_KEY, "idem-key-001")
+                .header(HEADER_RUN_ID, "async-import-run-01")
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::ACCEPTED);
+    let accepted1: ImportAcceptedResponse = read_json_body(resp1).await;
+    assert_eq!(accepted1.run_id, "async-import-run-01");
+    assert_ne!(accepted1.job_id, "");
+
+    // 2. Duplicate POST /v1/imports with same Idempotency-Key returns same job_id without duplicating work
+    let resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/imports")
+                .header("content-type", "application/json")
+                .header(HEADER_IDEMPOTENCY_KEY, "idem-key-001")
+                .header(HEADER_RUN_ID, "different-run-should-be-ignored")
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::ACCEPTED);
+    let accepted2: ImportAcceptedResponse = read_json_body(resp2).await;
+    assert_eq!(accepted2.job_id, accepted1.job_id);
+    assert_eq!(accepted2.run_id, accepted1.run_id);
+
+    // 3. Poll GET /v1/jobs/{job_id} until succeeded
+    let mut final_job: Option<ImportJob> = None;
+    for _ in 0..50 {
+        let poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/jobs/{}", accepted1.job_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll.status(), StatusCode::OK);
+        let job: ImportJob = read_json_body(poll).await;
+        if job.status != ImportJobStatus::Queued {
+            final_job = Some(job);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let job = final_job.expect("import job should complete");
+    assert_eq!(
+        job.status,
+        ImportJobStatus::Succeeded,
+        "job failed: {:?}",
+        job.error
+    );
+    assert_eq!(job.run_id, "async-import-run-01");
+    assert_ne!(job.trace_ids, Vec::<String>::new());
+    assert!(job.error.is_none());
+
+    // 4. Unknown job -> 404 Not Found
+    let missing = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/jobs/job-nonexistent")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let err: ApiErrorBody = read_json_body(missing).await;
+    assert_eq!(err.code, "JOB_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn evidence_endpoint_verifies_integrity_and_detects_tampering() {
+    let tmp = TempTestDir::new("evidence-tamper");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let snapshot = load_worked_example_snapshot("evidence-run-01");
+    seed_run(&store, &snapshot);
+
+    let app = build_router(store);
+
+    // 1. Clean run -> 200 OK with integrity_verified = true
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/evidence/evidence-run-01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let evidence: EvidenceResponse = read_json_body(ok_resp).await;
+    assert_eq!(evidence.run_id, "evidence-run-01");
+    assert!(evidence.integrity_verified);
+    assert_eq!(evidence.manifest.run_id, "evidence-run-01");
+
+    // 2. Missing run -> 404 Not Found
+    let missing_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/evidence/no-such-run")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. Tamper with stored graph artifact -> 409 Conflict
+    let graph_file = tmp
+        .path()
+        .join("evidence-run-01")
+        .join("graphs")
+        .join(format!("{}.json", snapshot.trace_id));
+    fs::write(&graph_file, b"{\"tampered\":true}").expect("tamper graph file");
+
+    let tampered_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/evidence/evidence-run-01")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tampered_resp.status(), StatusCode::CONFLICT);
+    let err: ApiErrorBody = read_json_body(tampered_resp).await;
+    assert_eq!(err.code, "INTEGRITY_FAILED");
+}
+
+async fn post_json<T: serde::Serialize>(
+    app: &axum::Router,
+    uri: &str,
+    payload: &T,
+) -> axum::response::Response {
+    app.clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(payload).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn experiments_plans_and_execute_enforce_deny_by_default() {
+    let tmp = TempTestDir::new("experiments-api");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let app = build_router(store);
+
+    let approved = sample_experiment_manifest("exp-http-01");
+    let mut unapproved = approved.clone();
+    unapproved.approved = false;
+
+    let mut prod = approved.clone();
+    prod.environment = "production".to_owned();
+
+    let mut expired = approved.clone();
+    expired.expires_at_utc = "2026-11-01T00:00:00Z".to_owned();
+
+    let mut ext_writes = approved.clone();
+    ext_writes.limits.allow_external_writes = true;
+
+    let now = "2026-11-29T12:00:00Z";
+    let plan_uri = format!("/v1/experiments/plans?now_utc={now}");
+    let exec_uri = format!("/v1/experiments/exp-http-01/execute?now_utc={now}");
+
+    // 1. POST /v1/experiments/plans on approved -> 200 OK, authorized = true
+    let plan_ok = post_json(&app, &plan_uri, &approved).await;
+    assert_eq!(plan_ok.status(), StatusCode::OK);
+    let plan_body: ExperimentPlanResponse = read_json_body(plan_ok).await;
+    assert!(plan_body.authorized);
+    assert!(plan_body.denial_reason.is_none());
+    assert_eq!(plan_body.experiment_id, "exp-http-01");
+    assert_eq!(plan_body.environment, "local");
+    assert_eq!(plan_body.manifest_hash.len(), 64);
+
+    // 2. POST /v1/experiments/plans on unapproved -> 200 OK, authorized = false
+    let plan_denied = post_json(&app, &plan_uri, &unapproved).await;
+    assert_eq!(plan_denied.status(), StatusCode::OK);
+    let denied_body: ExperimentPlanResponse = read_json_body(plan_denied).await;
+    assert!(!denied_body.authorized);
+    assert!(denied_body.denial_reason.is_some());
+
+    // 3. POST /v1/experiments/{id}/execute on approved -> 200 OK
+    let exec_ok = post_json(&app, &exec_uri, &approved).await;
+    assert_eq!(exec_ok.status(), StatusCode::OK);
+    let exec_body: ExperimentExecuteResponse = read_json_body(exec_ok).await;
+    assert_eq!(exec_body.experiment_id, "exp-http-01");
+    assert_eq!(exec_body.status, "authorized_dry_run");
+    assert_eq!(exec_body.evidence_class, EvidenceClass::Experimental);
+
+    // 4. POST /v1/experiments/{id}/execute with mismatched path ID -> 400 Bad Request
+    let mismatch = post_json(
+        &app,
+        &format!("/v1/experiments/wrong-id/execute?now_utc={now}"),
+        &approved,
+    )
+    .await;
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    let err: ApiErrorBody = read_json_body(mismatch).await;
+    assert_eq!(err.code, "EXPERIMENT_ID_MISMATCH");
+
+    // 5. POST /v1/experiments/{id}/execute on unapproved/prod/expired/external-writes -> 403 Forbidden
+    for (label, manifest) in [
+        ("unapproved", &unapproved),
+        ("production", &prod),
+        ("expired", &expired),
+        ("external_writes", &ext_writes),
+    ] {
+        let resp = post_json(&app, &exec_uri, manifest).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "expected 403 Forbidden for {label} manifest"
+        );
+        let err: ApiErrorBody = read_json_body(resp).await;
+        assert_eq!(err.code, "PERMISSION_DENIED");
+    }
+}
+
+#[tokio::test]
+async fn live_otlp_traces_receiver_accepts_json_and_gzipped_protobuf_and_caps_gzip_bombs() {
+    let tmp = TempTestDir::new("otlp-receiver");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let app = build_router(store.clone());
+
+    // 1. OTLP/JSON via POST /v1/traces
+    let json_payload = sample_otlp_json_bytes();
+    let json_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header("content-type", "application/json")
+                .body(Body::from(json_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_resp.status(), StatusCode::OK);
+    let json_run_id = json_resp
+        .headers()
+        .get(HEADER_RUN_ID)
+        .expect("x-systemcircuit-run-id header")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let otlp_body: OtlpTraceResponse = read_json_body(json_resp).await;
+    assert_eq!(otlp_body, OtlpTraceResponse::default());
+    assert!(store
+        .verify_run_integrity(&json_run_id)
+        .expect("verify JSON run"));
+
+    // 2. Gzipped OTLP/Protobuf via POST /v1/traces
+    let gz_proto_payload = sample_gzipped_otlp_protobuf_bytes();
+    let proto_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header("content-type", "application/x-protobuf")
+                .header("content-encoding", "gzip")
+                .body(Body::from(gz_proto_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proto_resp.status(), StatusCode::OK);
+    let proto_run_id = proto_resp
+        .headers()
+        .get(HEADER_RUN_ID)
+        .expect("x-systemcircuit-run-id header")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let proto_body: OtlpTraceResponse = read_json_body(proto_resp).await;
+    assert_eq!(proto_body, OtlpTraceResponse::default());
+    assert!(store
+        .verify_run_integrity(&proto_run_id)
+        .expect("verify proto run"));
+
+    // Verify stored graph from protobuf run is queryable via GET /v1/runs/{run_id}/graphs/{trace_id}
+    let graph_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/runs/{proto_run_id}/graphs/aabbccdd11223344556677889900abcd"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(graph_resp.status(), StatusCode::OK);
+    let detail: GraphDetailResponse = read_json_body(graph_resp).await;
+    assert_eq!(detail.graph.nodes.len(), 2);
+
+    // 3. High-ratio gzip bomb -> 413 Payload Too Large (LIMIT_EXCEEDED)
+    let mut bomb_encoder = GzEncoder::new(Vec::new(), Compression::best());
+    bomb_encoder
+        .write_all(&vec![b'0'; 512 * 1024])
+        .expect("write zeros");
+    let bomb_bytes = bomb_encoder.finish().expect("finish bomb");
+    let bomb_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/traces")
+                .header("content-type", "application/json")
+                .header("content-encoding", "gzip")
+                .body(Body::from(bomb_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err: ApiErrorBody = read_json_body(bomb_resp).await;
+    assert_eq!(err.code, "LIMIT_EXCEEDED");
 }

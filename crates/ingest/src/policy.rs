@@ -17,6 +17,8 @@ pub const DEFAULT_MAX_ATTRIBUTES_PER_SPAN: usize = 64;
 pub const DEFAULT_MAX_ATTR_VALUE_LEN: usize = 1024;
 /// Default maximum number of links allowed on a single span.
 pub const DEFAULT_MAX_LINKS_PER_SPAN: usize = 64;
+/// Default maximum decompression ratio allowed for gzip-compressed OTLP payloads.
+pub const DEFAULT_MAX_DECOMPRESS_RATIO: usize = 20;
 
 /// Additional allowlisted OTLP attributes beyond [`DEFAULT_ATTRIBUTE_ALLOWLIST`].
 const EXTRA_INGEST_ALLOWLIST: &[&str] = &[
@@ -49,6 +51,8 @@ pub struct IngestLimits {
     pub max_attr_value_len: usize,
     /// Maximum links permitted on a single span.
     pub max_links_per_span: usize,
+    /// Maximum allowed decompression ratio (`decompressed_bytes / compressed_bytes`) for gzip payloads.
+    pub max_decompress_ratio: usize,
 }
 
 impl Default for IngestLimits {
@@ -61,6 +65,7 @@ impl Default for IngestLimits {
             max_attributes_per_span: DEFAULT_MAX_ATTRIBUTES_PER_SPAN,
             max_attr_value_len: DEFAULT_MAX_ATTR_VALUE_LEN,
             max_links_per_span: DEFAULT_MAX_LINKS_PER_SPAN,
+            max_decompress_ratio: DEFAULT_MAX_DECOMPRESS_RATIO,
         }
     }
 }

@@ -1,17 +1,24 @@
-//! Localhost-only HTTP v1 read & simulation API server for SystemCircuit.
+//! Localhost-only HTTP v1 API & live OTLP/HTTP receiver server for SystemCircuit.
 //!
 //! Enforces strict loopback-only binding (`127.0.0.1` / `::1`) by default per `SECURITY.md`,
-//! validates all run/trace identifiers against path traversal before touching the filesystem,
-//! and serves deterministic, versioned JSON payloads with typed error envelopes.
+//! validates all run/trace/job/experiment identifiers against path traversal before touching the
+//! filesystem, enforces bounded OTLP ingestion limits (including gzip decompression-ratio caps),
+//! enforces deny-by-default experiment governance, and serves deterministic, versioned JSON
+//! payloads with typed error envelopes.
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
+use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -20,9 +27,13 @@ use systemcircuit_analysis::{
     attribute_trace, compare_runs, critical_path, AttributionReport, PathResult,
 };
 use systemcircuit_contracts::{
-    ComparisonReport, ContractError, GraphSnapshot, OperationMapping, SimulationRequest,
-    SimulationResult, SCHEMA_VERSION_V1,
+    canonical_json_bytes, sha256_hex, ComparisonReport, ContractError, EvidenceClass,
+    ExperimentManifest, GraphSnapshot, OperationMapping, SimulationRequest, SimulationResult,
+    SCHEMA_VERSION_V1,
 };
+use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
+use systemcircuit_graph::{build_run_graphs, GraphPolicy};
+use systemcircuit_ingest::{normalize_auto, IngestPolicy};
 use systemcircuit_simulation::simulate;
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest, MANIFEST_FILENAME};
 
@@ -31,6 +42,12 @@ pub const DEFAULT_PORT: u16 = 8090;
 
 /// Default local run store root directory.
 pub const DEFAULT_STORE_ROOT: &str = ".systemcircuit/runs";
+
+/// Header name for client-supplied idempotency keys on `POST /v1/imports`.
+pub const HEADER_IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// Header name for optional client-supplied or server-generated run identifiers.
+pub const HEADER_RUN_ID: &str = "x-systemcircuit-run-id";
 
 /// Runtime configuration for the SystemCircuit HTTP v1 server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +152,102 @@ pub struct SimulationApiRequest {
     pub request: SimulationRequest,
 }
 
+/// Lifecycle state of an asynchronous trace import job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportJobStatus {
+    /// Import task has been accepted and is queued or running.
+    Queued,
+    /// Import task succeeded and persisted all run artifacts.
+    Succeeded,
+    /// Import task failed validation, limit checks, or storage persistence.
+    Failed,
+}
+
+/// Status record for an asynchronous import job (`GET /v1/jobs/{job_id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportJob {
+    /// Unique job identifier.
+    pub job_id: String,
+    /// Target run identifier in the local run store.
+    pub run_id: String,
+    /// Current lifecycle status (`queued`, `succeeded`, or `failed`).
+    pub status: ImportJobStatus,
+    /// Deterministically sorted list of imported trace identifiers once succeeded.
+    pub trace_ids: Vec<String>,
+    /// Failure description when `status == failed`.
+    pub error: Option<String>,
+}
+
+/// Response payload for `POST /v1/imports` (`202 Accepted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportAcceptedResponse {
+    /// Unique job identifier for polling `GET /v1/jobs/{job_id}`.
+    pub job_id: String,
+    /// Target run identifier in the local run store.
+    pub run_id: String,
+    /// Current lifecycle status (`queued`, `succeeded`, or `failed`).
+    pub status: ImportJobStatus,
+}
+
+/// Response payload for `GET /v1/evidence/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceResponse {
+    /// Verified run identifier.
+    pub run_id: String,
+    /// Always `true` on `200 OK`; tampered runs return `409 Conflict`.
+    pub integrity_verified: bool,
+    /// Verified SHA-256 run manifest.
+    pub manifest: RunManifest,
+}
+
+/// Optional query parameters for experiment planning and execution endpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ExperimentQuery {
+    /// Optional UTC timestamp in RFC 3339 format (`YYYY-MM-DDTHH:MM:SSZ`) for expiration checking.
+    pub now_utc: Option<String>,
+}
+
+/// Response payload for `POST /v1/experiments/plans`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentPlanResponse {
+    /// Experiment identifier from the manifest.
+    pub experiment_id: String,
+    /// Lowercase SHA-256 hex digest of the canonical manifest JSON bytes.
+    pub manifest_hash: String,
+    /// Whether the manifest passed all deny-by-default authorization checks.
+    pub authorized: bool,
+    /// Denial reason when `authorized == false`.
+    pub denial_reason: Option<String>,
+    /// Target execution environment declared in the manifest.
+    pub environment: String,
+}
+
+/// Response payload for `POST /v1/experiments/{experiment_id}/execute`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExperimentExecuteResponse {
+    /// Authorized experiment identifier.
+    pub experiment_id: String,
+    /// Execution status (`"authorized_dry_run"`).
+    pub status: String,
+    /// Lowercase SHA-256 hex digest of the canonical manifest JSON bytes.
+    pub manifest_hash: String,
+    /// Epistemic provenance (`EvidenceClass::Experimental`).
+    pub evidence_class: EvidenceClass,
+}
+
+/// Empty OTLP `partialSuccess` object returned by `POST /v1/traces`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpPartialSuccess {}
+
+/// Standard OTLP/HTTP trace export response (`{"partialSuccess":{}}`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpTraceResponse {
+    /// OTLP partial success descriptor (empty object on full acceptance).
+    #[serde(rename = "partialSuccess")]
+    pub partial_success: OtlpPartialSuccess,
+}
+
 /// Typed JSON error envelope returned for all HTTP v1 error responses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorBody {
@@ -164,6 +277,22 @@ impl ApiError {
     fn not_found(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn internal(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
             code,
             message: message.into(),
         }
@@ -215,15 +344,94 @@ impl IntoResponse for ApiError {
     }
 }
 
+#[derive(Debug, Default)]
+struct JobRegistryInner {
+    jobs: BTreeMap<String, ImportJob>,
+    idempotency: BTreeMap<String, String>,
+}
+
+/// Thread-safe in-memory registry for asynchronous import jobs and `Idempotency-Key` deduplication.
+#[derive(Debug, Clone, Default)]
+struct JobRegistry {
+    inner: Arc<Mutex<JobRegistryInner>>,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl JobRegistry {
+    fn next_sequence(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn lookup_idempotent(&self, key: &str) -> Option<ImportJob> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let job_id = guard.idempotency.get(key)?;
+        guard.jobs.get(job_id).cloned()
+    }
+
+    fn insert_queued(&self, job: ImportJob, idempotency_key: Option<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(key) = idempotency_key {
+            guard.idempotency.insert(key, job.job_id.clone());
+        }
+        guard.jobs.insert(job.job_id.clone(), job);
+    }
+
+    fn mark_succeeded(&self, job_id: &str, trace_ids: Vec<String>) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = guard.jobs.get_mut(job_id) {
+            job.status = ImportJobStatus::Succeeded;
+            job.trace_ids = trace_ids;
+            job.error = None;
+        }
+    }
+
+    fn mark_failed(&self, job_id: &str, err: String) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(job) = guard.jobs.get_mut(job_id) {
+            job.status = ImportJobStatus::Failed;
+            job.error = Some(err);
+        }
+    }
+
+    fn get(&self, job_id: &str) -> Option<ImportJob> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.jobs.get(job_id).cloned()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AppState {
     store: Arc<LocalRunStore>,
+    jobs: JobRegistry,
+    environment_policy: EnvironmentPolicy,
+    ingest_policy: IngestPolicy,
 }
 
 /// Builds the HTTP v1 [`Router`] backed by `store`.
 pub fn build_router(store: LocalRunStore) -> Router {
+    let ingest_policy = IngestPolicy::default();
+    let max_body = ingest_policy.limits.max_payload_bytes.saturating_add(1024);
+
     let state = AppState {
         store: Arc::new(store),
+        jobs: JobRegistry::default(),
+        environment_policy: EnvironmentPolicy::default(),
+        ingest_policy,
     };
 
     Router::new()
@@ -236,6 +444,16 @@ pub fn build_router(store: LocalRunStore) -> Router {
         )
         .route("/v1/comparisons", post(handle_post_comparison))
         .route("/v1/simulations", post(handle_post_simulation))
+        .route("/v1/imports", post(handle_post_import))
+        .route("/v1/jobs/{job_id}", get(handle_get_job))
+        .route("/v1/evidence/{run_id}", get(handle_get_evidence))
+        .route("/v1/experiments/plans", post(handle_post_experiment_plan))
+        .route(
+            "/v1/experiments/{experiment_id}/execute",
+            post(handle_post_experiment_execute),
+        )
+        .route("/v1/traces", post(handle_post_otlp_traces))
+        .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
 }
 
@@ -353,6 +571,322 @@ async fn handle_post_simulation(
     Ok(Json(result))
 }
 
+async fn handle_post_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ImportAcceptedResponse>), ApiError> {
+    enforce_payload_limit(&body, state.ingest_policy.limits.max_payload_bytes)?;
+
+    let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
+    if let Some(ref key) = idempotency_key {
+        if let Some(existing) = state.jobs.lookup_idempotent(key) {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(ImportAcceptedResponse {
+                    job_id: existing.job_id,
+                    run_id: existing.run_id,
+                    status: existing.status,
+                }),
+            ));
+        }
+    }
+
+    let seq = state.jobs.next_sequence();
+    let run_id = resolve_or_generate_run_id(&headers, &body, "import", seq)?;
+    let job_id = format!("job-{seq:06}");
+    let content_type = extract_optional_header(&headers, CONTENT_TYPE.as_str())?;
+
+    let job = ImportJob {
+        job_id: job_id.clone(),
+        run_id: run_id.clone(),
+        status: ImportJobStatus::Queued,
+        trace_ids: Vec::new(),
+        error: None,
+    };
+    state.jobs.insert_queued(job, idempotency_key);
+
+    let store = Arc::clone(&state.store);
+    let jobs = state.jobs.clone();
+    let policy = state.ingest_policy.clone();
+    let spawned_job_id = job_id.clone();
+    let spawned_run_id = run_id.clone();
+
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            ingest_and_store(
+                &store,
+                &policy,
+                &body,
+                content_type.as_deref(),
+                &spawned_run_id,
+            )
+        })
+        .await;
+
+        match result {
+            Ok(Ok(trace_ids)) => jobs.mark_succeeded(&spawned_job_id, trace_ids),
+            Ok(Err(err)) => jobs.mark_failed(&spawned_job_id, err.to_string()),
+            Err(join_err) => {
+                jobs.mark_failed(&spawned_job_id, format!("import task failed: {join_err}"));
+            }
+        }
+    });
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(ImportAcceptedResponse {
+            job_id,
+            run_id,
+            status: ImportJobStatus::Queued,
+        }),
+    ))
+}
+
+async fn handle_get_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<String>,
+) -> Result<Json<ImportJob>, ApiError> {
+    validate_safe_id(&job_id)
+        .map_err(|err| ApiError::bad_request("INVALID_JOB_ID", err.to_string()))?;
+
+    let job = state
+        .jobs
+        .get(&job_id)
+        .ok_or_else(|| ApiError::not_found("JOB_NOT_FOUND", format!("job '{job_id}' not found")))?;
+
+    Ok(Json(job))
+}
+
+async fn handle_get_evidence(
+    State(state): State<AppState>,
+    AxumPath(run_id): AxumPath<String>,
+) -> Result<Json<EvidenceResponse>, ApiError> {
+    validate_safe_id(&run_id)
+        .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
+
+    let manifest_path = state.store.root().join(&run_id).join(MANIFEST_FILENAME);
+    if !manifest_path.is_file() {
+        return Err(ApiError::not_found(
+            "RUN_NOT_FOUND",
+            format!("run '{run_id}' not found"),
+        ));
+    }
+
+    state
+        .store
+        .verify_run_integrity(&run_id)
+        .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
+
+    let manifest = state
+        .store
+        .read_manifest(&run_id)
+        .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
+
+    Ok(Json(EvidenceResponse {
+        run_id,
+        integrity_verified: true,
+        manifest,
+    }))
+}
+
+async fn handle_post_experiment_plan(
+    State(state): State<AppState>,
+    Query(query): Query<ExperimentQuery>,
+    Json(manifest): Json<ExperimentManifest>,
+) -> Result<Json<ExperimentPlanResponse>, ApiError> {
+    let manifest_bytes = canonical_json_bytes(&manifest).map_err(ApiError::from_contract)?;
+    let manifest_hash = sha256_hex(&manifest_bytes);
+    let checked_at_utc = query.now_utc.unwrap_or_else(current_utc_rfc3339);
+
+    let (authorized, denial_reason) =
+        match authorize_manifest(&manifest, &state.environment_policy, &checked_at_utc) {
+            Ok(()) => (true, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
+
+    Ok(Json(ExperimentPlanResponse {
+        experiment_id: manifest.experiment_id,
+        manifest_hash,
+        authorized,
+        denial_reason,
+        environment: manifest.environment,
+    }))
+}
+
+async fn handle_post_experiment_execute(
+    State(state): State<AppState>,
+    AxumPath(experiment_id): AxumPath<String>,
+    Query(query): Query<ExperimentQuery>,
+    Json(manifest): Json<ExperimentManifest>,
+) -> Result<Json<ExperimentExecuteResponse>, ApiError> {
+    validate_safe_id(&experiment_id)
+        .map_err(|err| ApiError::bad_request("INVALID_EXPERIMENT_ID", err.to_string()))?;
+
+    if manifest.experiment_id != experiment_id {
+        return Err(ApiError::bad_request(
+            "EXPERIMENT_ID_MISMATCH",
+            format!(
+                "path experiment_id '{experiment_id}' does not match manifest.experiment_id '{}'",
+                manifest.experiment_id
+            ),
+        ));
+    }
+
+    let checked_at_utc = query.now_utc.unwrap_or_else(current_utc_rfc3339);
+    authorize_manifest(&manifest, &state.environment_policy, &checked_at_utc)
+        .map_err(ApiError::from_contract)?;
+
+    let manifest_bytes = canonical_json_bytes(&manifest).map_err(ApiError::from_contract)?;
+    let manifest_hash = sha256_hex(&manifest_bytes);
+
+    Ok(Json(ExperimentExecuteResponse {
+        experiment_id: manifest.experiment_id,
+        status: "authorized_dry_run".to_owned(),
+        manifest_hash,
+        evidence_class: EvidenceClass::Experimental,
+    }))
+}
+
+async fn handle_post_otlp_traces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    enforce_payload_limit(&body, state.ingest_policy.limits.max_payload_bytes)?;
+
+    let seq = state.jobs.next_sequence();
+    let run_id = resolve_or_generate_run_id(&headers, &body, "otlp", seq)?;
+    let content_type = extract_optional_header(&headers, CONTENT_TYPE.as_str())?;
+
+    let store = Arc::clone(&state.store);
+    let policy = state.ingest_policy.clone();
+    let run_id_for_task = run_id.clone();
+
+    let ingest_res = tokio::task::spawn_blocking(move || {
+        ingest_and_store(
+            &store,
+            &policy,
+            &body,
+            content_type.as_deref(),
+            &run_id_for_task,
+        )
+    })
+    .await
+    .map_err(|err| {
+        ApiError::internal("TASK_JOIN_ERROR", format!("OTLP ingest task failed: {err}"))
+    })?;
+
+    ingest_res.map_err(ApiError::from_contract)?;
+
+    let header_value = HeaderValue::from_str(&run_id)
+        .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
+
+    let mut response = (StatusCode::OK, Json(OtlpTraceResponse::default())).into_response();
+    response
+        .headers_mut()
+        .insert(HeaderName::from_static(HEADER_RUN_ID), header_value);
+    Ok(response)
+}
+
+fn enforce_payload_limit(body: &[u8], max_payload_bytes: usize) -> Result<(), ApiError> {
+    if body.len() > max_payload_bytes {
+        return Err(ApiError::from_contract(ContractError::LimitExceeded(
+            format!(
+                "payload size {} bytes exceeds max_payload_bytes ({max_payload_bytes})",
+                body.len()
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn extract_optional_header(headers: &HeaderMap, name: &str) -> Result<Option<String>, ApiError> {
+    let Some(value) = headers.get(name) else {
+        return Ok(None);
+    };
+    let text = value.to_str().map_err(|err| {
+        ApiError::bad_request(
+            "INVALID_HEADER",
+            format!("header '{name}' is not valid UTF-8/ASCII: {err}"),
+        )
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+fn resolve_or_generate_run_id(
+    headers: &HeaderMap,
+    body: &[u8],
+    prefix: &str,
+    seq: u64,
+) -> Result<String, ApiError> {
+    if let Some(run_id) = extract_optional_header(headers, HEADER_RUN_ID)? {
+        validate_safe_id(&run_id)
+            .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
+        return Ok(run_id);
+    }
+    let digest = sha256_hex(body);
+    Ok(format!("{prefix}-{seq:06}-{}", &digest[..12]))
+}
+
+fn ingest_and_store(
+    store: &LocalRunStore,
+    base_policy: &IngestPolicy,
+    raw_bytes: &[u8],
+    content_type: Option<&str>,
+    run_id: &str,
+) -> Result<Vec<String>, ContractError> {
+    validate_safe_id(run_id)?;
+
+    let mut policy = base_policy.clone();
+    run_id.clone_into(&mut policy.run_id);
+
+    let normalized = normalize_auto(raw_bytes, content_type, &policy)?;
+    let graph_policy = GraphPolicy::from_run(&normalized);
+    let built = build_run_graphs(&normalized, &graph_policy)?;
+
+    let mut snapshots: Vec<GraphSnapshot> = built.into_iter().map(|g| g.snapshot).collect();
+    if snapshots.is_empty() {
+        return Err(ContractError::Validation(
+            "OTLP payload produced zero traces".to_owned(),
+        ));
+    }
+    snapshots.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));
+
+    let mut analyzed: Vec<(GraphSnapshot, PathResult, AttributionReport)> =
+        Vec::with_capacity(snapshots.len());
+    let mut trace_ids = Vec::with_capacity(snapshots.len());
+
+    for snapshot in snapshots {
+        validate_safe_id(&snapshot.trace_id)?;
+        let path_result = critical_path(&snapshot, None)?;
+        let attribution = attribute_trace(&snapshot, &path_result)?;
+        trace_ids.push(snapshot.trace_id.clone());
+        analyzed.push((snapshot, path_result, attribution));
+    }
+
+    store.init_run(run_id, &normalized.source_revision, &normalized.workload_id)?;
+    store.write_raw_artifact(run_id, "traces/input.otlp", raw_bytes)?;
+
+    for (snapshot, path_result, attribution) in &analyzed {
+        let tid = &snapshot.trace_id;
+        store.write_json_artifact(run_id, &format!("graphs/{tid}.json"), snapshot)?;
+        store.write_json_artifact(run_id, &format!("analysis/{tid}.path.json"), path_result)?;
+        store.write_json_artifact(
+            run_id,
+            &format!("analysis/{tid}.attribution.json"),
+            attribution,
+        )?;
+    }
+
+    Ok(trace_ids)
+}
+
 fn load_manifest_checked(store: &LocalRunStore, run_id: &str) -> Result<RunManifest, ApiError> {
     validate_safe_id(run_id)
         .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
@@ -394,4 +928,32 @@ fn load_run_snapshots_checked(
     }
     snapshots.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));
     Ok(snapshots)
+}
+
+fn current_utc_rfc3339() -> String {
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs());
+    format_unix_secs_rfc3339(unix_secs)
+}
+
+fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
+    let days = i64::try_from(unix_secs / 86_400).unwrap_or(0);
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }

@@ -574,9 +574,12 @@ async fn otlp_json_layer_captures_real_gold_order_trace_and_writes_golden_bundle
         serde_json::from_str(&otlp_json).expect("deserialize OTLP JSON");
     verify_gold_otlp_bundle(&parsed);
 
-    otlp_layer
-        .write_to_file(&golden_trace_path)
-        .expect("write Rust golden OTLP trace bundle");
+    let update_golden = std::env::var("UPDATE_GOLDEN_TRACES").is_ok_and(|v| v == "1");
+    if !golden_trace_path.exists() || update_golden {
+        otlp_layer
+            .write_to_file(&golden_trace_path)
+            .expect("write Rust golden OTLP trace bundle");
+    }
     assert!(golden_trace_path.exists());
 
     let disk_raw = std::fs::read_to_string(&golden_trace_path).expect("read written OTLP trace");

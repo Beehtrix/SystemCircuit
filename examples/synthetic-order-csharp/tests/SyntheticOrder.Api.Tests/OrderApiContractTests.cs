@@ -395,7 +395,14 @@ public sealed class OrderApiContractTests
             Assert.Equal(1, byOpId[childOp].Kind); // SPAN_KIND_INTERNAL
         }
 
-        exporter.FlushToFile(goldenTracePath);
+        var updateGolden = string.Equals(
+            Environment.GetEnvironmentVariable("UPDATE_GOLDEN_TRACES"),
+            "1",
+            StringComparison.Ordinal);
+        if (!File.Exists(goldenTracePath) || updateGolden)
+        {
+            exporter.FlushToFile(goldenTracePath);
+        }
         Assert.True(File.Exists(goldenTracePath), $"Expected golden trace at {goldenTracePath}");
 
         var diskJson = File.ReadAllText(goldenTracePath);
