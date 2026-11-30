@@ -7,6 +7,8 @@
 
 **SystemCircuit** is an open-source, Rust-first, deterministic causal observability, execution-graph attribution, and performance optimization platform for distributed software — with **zero AI/LLM runtime dependencies** and `#![forbid(unsafe_code)]`.
 
+> **Website**: [manish0jha.github.io/SystemCircuit](https://manish0jha.github.io/SystemCircuit/) — guides, reference, troubleshooting, and comparisons (source in [`website/`](website/)).
+>
 > **Start Here**: [5-Minute Getting Started](docs/GETTING-STARTED.md) · [Concepts & Learning Guide (with Diagrams)](docs/CONCEPTS-AND-LEARNING.md) · [Production Use-Case Playbooks](docs/USE-CASES.md) · [Runnable Examples](examples/README.md) · [Full Documentation Hub](docs/README.md)
 
 ---

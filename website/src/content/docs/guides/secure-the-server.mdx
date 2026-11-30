@@ -1,0 +1,160 @@
+---
+title: Secure the server
+description: Turn on bearer API keys or OIDC for sc serve, isolate tenants, enforce scopes and rate limits, and expose the server beyond loopback safely.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+By default `sc serve` listens only on `127.0.0.1` and has no authentication. That is fine on your laptop. As soon as other machines or other teams reach it, turn on authentication. This guide sets up hashed bearer API keys, then shows the OIDC alternative, scopes, rate limits, and the rules for binding to a network address.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- For OIDC only: an `sc` binary built with the `oidc` Cargo feature (the `sc-linux-x86_64-cloud` release build and the image built from the repository's Dockerfile include it) and an identity provider that issues RS256 or ES256 JWTs. See [Cargo features](/SystemCircuit/reference/cargo-features/).
+
+## How tenants work
+
+Every authenticated request resolves to a tenant ID. Runs, manifests, graphs, import jobs, and idempotency keys are stored per tenant under `tenants/<tenant_id>/` in the store, and a tenant cannot read another tenant's data: such requests get `404`. The tenant `local` is reserved for unauthenticated mode, where runs live at the store root; API keys and tokens cannot use it.
+
+## Set up bearer API keys
+
+<Steps>
+
+1. **Generate a key and its SHA-256 digest.**
+
+   The server never stores keys, only the lowercase hex SHA-256 digest of each key.
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   KEY=$(openssl rand -hex 32)
+   printf %s "$KEY" | sha256sum
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   $bytes = [byte[]]::new(32)
+   [System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+   $KEY = [Convert]::ToHexString($bytes).ToLower()
+   [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($KEY))).ToLower()
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   Give the key to the client through your secret manager. Keep only the digest.
+
+2. **Write the API keys file.**
+
+   Each entry maps a digest to a tenant, a subject (who the key belongs to), and optional scopes:
+
+   ```json title="api-keys.json"
+   {
+     "keys": [
+       { "sha256": "<64-hex digest>", "tenant_id": "team-a", "subject": "ci-bot", "scopes": ["runs:read", "runs:write"] },
+       { "sha256": "<64-hex digest>", "tenant_id": "team-b", "subject": "dashboard", "scopes": ["runs:read"] }
+     ]
+   }
+   ```
+
+   The server also accepts an object keyed by digest: `{"<64-hex digest>": {"tenant_id": "team-a", "subject": "ci-bot", "scopes": ["runs:read"]}}`. Tenant IDs may contain only letters, digits, `.`, `_`, and `-`.
+
+3. **Start the server with bearer authentication.**
+
+   ```bash
+   sc serve --auth bearer --api-keys-file ./api-keys.json --require-scopes --rate-limit-rps 50 --rate-limit-burst 100
+   ```
+
+   `--require-scopes` makes the server check scopes: `runs:read` for `GET` requests, `runs:write` for `POST` requests, and `runs:*` or `*` for both. Without it, any valid key has full access to its own tenant.
+
+   `--rate-limit-rps` and `--rate-limit-burst` give each tenant its own token bucket. The burst defaults to the RPS value. Without `--rate-limit-rps` there is no limit.
+
+4. **Call the API with the key.**
+
+   ```bash
+   curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8090/v1/runs
+   ```
+
+5. **Check the failure cases.**
+
+   These are real responses from a server set up as above:
+
+   | Request | Status | Body |
+   | --- | --- | --- |
+   | No `Authorization` header | `401` | `{"error":"missing or invalid credentials","code":"UNAUTHORIZED"}` |
+   | Unknown key | `401` | same as above |
+   | `team-b` key reads a `team-a` run | `404` | `{"error":"run 'order-csharp' not found","code":"RUN_NOT_FOUND"}` |
+   | `team-b` key (read-only) posts a trace | `403` | `{"error":"this operation requires the 'runs:write' scope","code":"INSUFFICIENT_SCOPE"}` |
+   | More requests than the bucket allows | `429` | `{"error":"rate limit exceeded for tenant 'team-a' (max_tokens=10, refill_per_sec=5)","code":"RATE_LIMITED"}` with a `retry-after` header |
+   | `GET /v1/health` without a key | `200` | `{"status":"ok","schema_version":"1.0.0"}` |
+
+   `401` bodies are always generic. The reason (for example `invalid or unknown Bearer API key`) goes only to the server's standard error.
+
+</Steps>
+
+To rotate a key, add the new digest to the file, restart the server, move clients to the new key, then remove the old digest and restart again. The file is read at startup.
+
+## Use OIDC instead of API keys
+
+With `--auth oidc`, the server validates JWTs from your identity provider:
+
+```bash
+sc serve --auth oidc \
+  --oidc-issuer https://login.example.com/realms/platform \
+  --oidc-audience systemcircuit-api \
+  --oidc-tenant-claim tenant_id \
+  --oidc-scopes-claim scope
+```
+
+The server discovers the JWKS through `<issuer>/.well-known/openid-configuration`, caches keys, and refetches when it sees an unknown key ID (at most once every 30 seconds). It accepts only RS256 and ES256, checks `iss`, `aud`, `exp`, and `nbf`, and reads the tenant from `--oidc-tenant-claim` (default `tenant_id`) and the scopes from `--oidc-scopes-claim` (default `scope`; a space-separated string or a JSON array). The issuer and the discovered `jwks_uri` must use `https://`; plain `http://` is accepted only for loopback hosts. `--require-scopes` and the rate-limit flags work the same way as with API keys.
+
+<Aside type="note">
+OIDC validation, key rotation, and the unknown-key throttle are covered by automated tests against a local JWKS server, not against a hosted identity provider. Check the behavior with your provider before you rely on it.
+</Aside>
+
+## Expose the server on a network
+
+`sc serve` refuses a non-loopback `--bind` unless you pass `--allow-non-loopback`, and it refuses `--allow-non-loopback` with `--auth none`:
+
+```text
+error: permission denied: refusing non-loopback bind with --auth none; configure --auth bearer|oidc or pass --insecure-no-auth explicitly
+```
+
+So a networked server looks like this:
+
+```bash
+sc serve --bind 0.0.0.0:8090 --allow-non-loopback --auth bearer --api-keys-file /etc/systemcircuit/api-keys/keys.json
+```
+
+`--insecure-no-auth` overrides the check and logs a warning. Use it only when something in front of the server, such as an authenticating proxy or service mesh, guarantees that no unauthenticated request can reach it.
+
+<Aside type="caution">
+`sc serve` speaks plain HTTP. Bearer keys and tokens travel in the `Authorization` header, so put the server behind a TLS-terminating load balancer, ingress, or proxy whenever traffic leaves the host.
+</Aside>
+
+## Expected result
+
+Requests without valid credentials get `401`, tenants see only their own runs, write requests from read-only keys get `403` when `--require-scopes` is on, and bursts above the limit get `429` with `retry-after`.
+
+## Troubleshooting
+
+| Error | Cause and fix |
+| --- | --- |
+| `--api-keys-file is required when --auth bearer is configured` | Add `--api-keys-file`. |
+| `API key entry must be a 64-character hex SHA-256 digest (never store plaintext keys)` | The file contains a key instead of its digest, or a truncated digest. |
+| `invalid tenant_id '<id>' in API key entry` | The tenant ID has characters other than letters, digits, `.`, `_`, and `-`. |
+| Every request gets `401` although the key looks right | The digest was computed over the key plus a trailing newline. Use `printf %s`, not `echo`, in Bash. |
+| `refusing to bind to non-loopback address` | Add `--allow-non-loopback` together with `--auth bearer` or `--auth oidc`. |
+| OIDC tokens are rejected | Check `iss` against `--oidc-issuer`, `aud` against `--oidc-audience`, the signing algorithm (RS256 or ES256 only), and that the tenant claim is present. The server log has the reason. |
+
+## Next
+
+- [Run in Docker](/SystemCircuit/guides/docker/)
+- [Deploy on Kubernetes](/SystemCircuit/guides/kubernetes-helm/)
+- [Security](/SystemCircuit/operate/security/)
+- [Server configuration reference](/SystemCircuit/reference/server-configuration/)

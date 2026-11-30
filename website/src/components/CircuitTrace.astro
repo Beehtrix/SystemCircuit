@@ -1,0 +1,202 @@
+---
+/**
+ * The landing-page hero: the repo's `fixtures/synthetic/worked_example.json` trace drawn as a
+ * circuit board. Each span is a trace on its own lane, positioned on a 0–100 ms time axis.
+ * Copper marks the critical path (setup → inventory → finalize); payment stays tin-grey and
+ * shows its 30 ms of slack. On load, current flows along the critical path once.
+ *
+ * Numbers come from `sc graph` / `sc simulate` on that fixture — keep them in sync if it changes.
+ */
+const x0 = 120; // left edge of the time axis
+const scale = 4.6; // px per ms
+const x = (ms: number) => x0 + ms * scale;
+
+const spans = [
+	{ op: 'order.setup', service: 'order-api', start: 0, dur: 10, lane: 0, critical: true },
+	{ op: 'order.inventory', service: 'inventory-service', start: 10, dur: 70, lane: 1, critical: true },
+	{ op: 'order.payment', service: 'payment-service', start: 10, dur: 40, lane: 2, critical: false },
+	{ op: 'order.finalize', service: 'order-api', start: 80, dur: 20, lane: 3, critical: true },
+];
+const laneY = (lane: number) => 54 + lane * 52;
+const width = x(100) + 40;
+const height = laneY(3) + 92;
+
+// The critical path as one continuous copper run: setup → down to inventory → down to finalize.
+const cp = [
+	`M ${x(0)} ${laneY(0)}`,
+	`H ${x(10)}`,
+	`V ${laneY(1)}`,
+	`H ${x(80)}`,
+	`V ${laneY(3)}`,
+	`H ${x(100)}`,
+].join(' ');
+---
+
+<figure class="circuit">
+	<div class="scroll" tabindex="0" aria-label="Trace diagram (scrolls horizontally on small screens)">
+	<svg
+		viewBox={`0 0 ${width} ${height}`}
+		role="img"
+		aria-labelledby="circuit-title circuit-desc"
+	>
+		<title id="circuit-title">Critical path of a 100 ms checkout request</title>
+		<desc id="circuit-desc">
+			Four spans on a 0 to 100 millisecond axis. Setup runs 0 to 10 ms. Inventory (70 ms) and
+			payment (40 ms) run in parallel from 10 ms. Finalize runs 80 to 100 ms. The critical path is
+			setup, inventory, finalize. Payment has 30 ms of slack.
+		</desc>
+
+		<!-- time axis ticks -->
+		{[0, 20, 40, 60, 80, 100].map((ms) => (
+			<g class="tick">
+				<line x1={x(ms)} x2={x(ms)} y1={26} y2={height - 52} />
+				<text x={x(ms)} y={18} text-anchor="middle">{ms} ms</text>
+			</g>
+		))}
+
+		<!-- lanes: labels + span traces -->
+		{spans.map((s) => (
+			<g class:list={['span', { critical: s.critical }]}>
+				<text class="op" x={x0 - 14} y={laneY(s.lane) + 4} text-anchor="end">{s.op.replace('order.', '')}</text>
+				<line class="trace" x1={x(s.start)} x2={x(s.start + s.dur)} y1={laneY(s.lane)} y2={laneY(s.lane)} />
+				<circle class="pad" cx={x(s.start)} cy={laneY(s.lane)} r="6" />
+				<circle class="pad" cx={x(s.start + s.dur)} cy={laneY(s.lane)} r="6" />
+				<text class="dur" x={x(s.start + s.dur / 2)} y={laneY(s.lane) - 12} text-anchor="middle">{s.dur} ms</text>
+			</g>
+		))}
+
+		<!-- payment's slack: the gap between finishing at 50 ms and finalize starting at 80 ms -->
+		<g class="slack">
+			<line x1={x(50) + 9} x2={x(80) - 4} y1={laneY(2)} y2={laneY(2)} />
+			<text x={x(65)} y={laneY(2) + 22} text-anchor="middle">30 ms slack</text>
+		</g>
+
+		<!-- the critical path, drawn once as a continuous run of copper -->
+		<path class="current" d={cp} pathLength="1" />
+
+		<!-- totals -->
+		<g class="totals">
+			<text x={x0 - 14} y={height - 22} text-anchor="end">request</text>
+			<line x1={x(0)} x2={x(100)} y1={height - 26} y2={height - 26} />
+			<text x={x(100)} y={height - 34} text-anchor="end" class="total">100 ms end to end, though the spans add up to 140 ms</text>
+		</g>
+	</svg>
+	</div>
+	<figcaption>
+		A real trace from the repo's test fixtures. Copper is the critical path: the only spans whose
+		speed changes the request's latency.
+	</figcaption>
+</figure>
+
+<style>
+	.circuit {
+		min-width: 0;
+		margin: 0;
+		padding: 1.25rem 1.25rem 0.75rem;
+		border-radius: 14px;
+		background:
+			radial-gradient(circle at 1px 1px, rgb(255 255 255 / 0.05) 1px, transparent 0) 0 0 / 14px 14px,
+			var(--sc-mask);
+		box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.06);
+		color: var(--sc-silk);
+	}
+	.scroll {
+		overflow-x: auto;
+	}
+	svg {
+		min-width: 34rem;
+		width: 100%;
+		height: auto;
+		display: block;
+		font-family: var(--sl-font);
+	}
+	.tick line {
+		stroke: rgb(255 255 255 / 0.07);
+		stroke-dasharray: 2 6;
+	}
+	.tick text {
+		fill: var(--sc-tin);
+		font-size: 11px;
+		font-variant-numeric: tabular-nums;
+	}
+	.op {
+		fill: var(--sc-silk);
+		font-size: 14px;
+		font-weight: 600;
+	}
+	.trace {
+		stroke: var(--sc-tin);
+		stroke-width: 7;
+		stroke-linecap: round;
+	}
+	.pad {
+		fill: var(--sc-mask);
+		stroke: var(--sc-tin);
+		stroke-width: 3;
+	}
+	.dur {
+		fill: var(--sc-tin);
+		font-size: 12px;
+		font-variant-numeric: tabular-nums;
+	}
+	.critical .trace {
+		stroke: var(--sc-copper);
+	}
+	.critical .pad {
+		stroke: var(--sc-copper);
+	}
+	.critical .dur {
+		fill: var(--sc-copper-lit);
+	}
+	.slack line {
+		stroke: var(--sc-tin);
+		stroke-width: 1.5;
+		stroke-dasharray: 3 5;
+	}
+	.slack text {
+		fill: var(--sc-tin);
+		font-size: 12px;
+		font-style: italic;
+	}
+	.current {
+		fill: none;
+		stroke: var(--sc-copper-lit);
+		stroke-width: 2.5;
+		stroke-linejoin: round;
+		stroke-dasharray: 1;
+		stroke-dashoffset: 0;
+		opacity: 0.9;
+		filter: drop-shadow(0 0 5px rgb(244 171 95 / 0.55));
+	}
+	.totals line {
+		stroke: var(--sc-silk);
+		stroke-width: 1.5;
+	}
+	.totals text {
+		fill: var(--sc-tin);
+		font-size: 12px;
+	}
+	.totals .total {
+		fill: var(--sc-silk);
+		font-weight: 600;
+	}
+	figcaption {
+		margin-top: 0.75rem;
+		font-size: 0.85rem;
+		line-height: 1.5;
+		color: var(--sc-tin);
+	}
+
+	/* The one orchestrated moment: current flows along the critical path once, on load. */
+	@media (prefers-reduced-motion: no-preference) {
+		.current {
+			stroke-dashoffset: 1;
+			animation: energize 1.6s cubic-bezier(0.6, 0, 0.2, 1) 0.35s forwards;
+		}
+		@keyframes energize {
+			to {
+				stroke-dashoffset: 0;
+			}
+		}
+	}
+</style>

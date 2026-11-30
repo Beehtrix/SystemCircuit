@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <title>SystemCircuit</title>
+  <path d="M5 9h8v14h14" stroke="#d08a43" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M13 14h8" stroke="#9fb0a7" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="5" cy="9" r="3" fill="#0d3b2e" stroke="#d08a43" stroke-width="2"/>
+  <circle cx="27" cy="23" r="3" fill="#0d3b2e" stroke="#d08a43" stroke-width="2"/>
+  <circle cx="21" cy="14" r="2.5" fill="#0d3b2e" stroke="#9fb0a7" stroke-width="2"/>
+</svg>

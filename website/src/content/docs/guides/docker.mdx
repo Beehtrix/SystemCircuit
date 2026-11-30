@@ -1,0 +1,144 @@
+---
+title: Run in Docker
+description: Build the SystemCircuit container image from the repository Dockerfile and run sc serve in a container with authentication and a persistent volume.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+The repository's [`Dockerfile`](https://github.com/Manish0Jha/SystemCircuit/blob/main/Dockerfile) builds one image that contains the `sc` binary and a static build of the React explorer. This guide builds the image and runs the server in it.
+
+<Aside type="caution" title="Image availability">
+The release workflow builds the image and pushes it to `ghcr.io/manish0jha/systemcircuit` only when a version tag (`v*`) is pushed. The current `v0.1.0-alpha.0` release was published before that job existed, and no public image could be confirmed when this page was written. Build the image yourself as shown below, and check the repository's packages page before you rely on a published tag.
+</Aside>
+
+## Before you start
+
+You need:
+
+- Docker with BuildKit (Docker Desktop or Docker Engine 23 or later).
+- A clone of the repository. The build context is the repository root.
+- An API keys file for bearer authentication. See [Secure the server](/SystemCircuit/guides/secure-the-server/).
+
+## What is in the image
+
+| Item | Value |
+| --- | --- |
+| Base | `debian:bookworm-slim`, with Rust 1.94 and Node 22 used only in the build stages |
+| Binary | `/usr/local/bin/sc` (the entrypoint) |
+| Default command | `serve --bind 127.0.0.1:8090 --store /data/runs` |
+| User | Non-root, UID and GID `10001` |
+| Run store | `/data/runs` |
+| Explorer bundle | `/usr/share/systemcircuit/ui` (static files; `sc serve` does not serve them) |
+| Exposed port | `8090` |
+| Cargo features | `cloud-storage,oidc,event-buses` by default |
+
+## Steps
+
+<Steps>
+
+1. **Build the image.**
+
+   ```bash
+   docker build -t systemcircuit:local .
+   ```
+
+   The default build compiles every storage, auth, and event bus backend, which pulls in native C code for the AWS SDK; the builder stage installs `cmake` and `clang` for it. For a smaller offline image with none of those backends, pass an empty feature list:
+
+   ```bash
+   docker build --build-arg CARGO_FEATURES="" -t systemcircuit:offline .
+   ```
+
+   You can also pick features, for example `--build-arg CARGO_FEATURES="cloud-aws,oidc,nats"`. See [Cargo features](/SystemCircuit/reference/cargo-features/).
+
+2. **Check the binary.**
+
+   The entrypoint is `sc`, so any subcommand works as the container command:
+
+   ```bash
+   docker run --rm systemcircuit:local version
+   ```
+
+3. **Run the server.**
+
+   The default command binds `127.0.0.1` inside the container, which is not reachable through a published port. To reach the server from the host, bind `0.0.0.0` in the container. That is a non-loopback address, so `sc serve` also requires `--allow-non-loopback` and real authentication. Publish the port on the host's loopback address only:
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   docker volume create sc-runs
+   docker run --rm --name systemcircuit \
+     -p 127.0.0.1:8090:8090 \
+     -v sc-runs:/data/runs \
+     -v "$PWD/api-keys.json:/etc/systemcircuit/api-keys/keys.json:ro" \
+     systemcircuit:local \
+     serve --bind 0.0.0.0:8090 --allow-non-loopback \
+       --auth bearer --api-keys-file /etc/systemcircuit/api-keys/keys.json \
+       --store /data/runs
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   docker volume create sc-runs
+   docker run --rm --name systemcircuit `
+     -p 127.0.0.1:8090:8090 `
+     -v sc-runs:/data/runs `
+     -v "${PWD}/api-keys.json:/etc/systemcircuit/api-keys/keys.json:ro" `
+     systemcircuit:local `
+     serve --bind 0.0.0.0:8090 --allow-non-loopback `
+       --auth bearer --api-keys-file /etc/systemcircuit/api-keys/keys.json `
+       --store /data/runs
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   The named volume keeps runs across container restarts. To use cloud storage instead, replace `--store /data/runs` with a storage URI and pass credentials with `-e`. See [Use cloud storage](/SystemCircuit/guides/cloud-storage/).
+
+4. **Call the server.**
+
+   ```bash
+   curl -s http://127.0.0.1:8090/v1/health
+   curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8090/v1/runs
+   ```
+
+5. **Run the worker from the same image (optional).**
+
+   ```bash
+   docker run --rm systemcircuit:local worker \
+     --from nats://nats.example.internal:4222/systemcircuit.traces.ingest \
+     --events nats://nats.example.internal:4222/systemcircuit.events \
+     --store "s3://systemcircuit-runs/runs?region=us-east-1" \
+     --tenant team-a
+   ```
+
+   See [Ingest from a message bus](/SystemCircuit/guides/worker-and-event-buses/).
+
+</Steps>
+
+<Aside type="note">
+These commands follow the Dockerfile and the `sc serve` guard rules, which are verified. Building and running the image was not part of the checks for this page; the image build runs in the project's release workflow.
+</Aside>
+
+## Expected result
+
+`docker run --rm systemcircuit:local version` prints the CLI and schema versions, and `curl http://127.0.0.1:8090/v1/health` returns `{"status":"ok","schema_version":"1.0.0"}` while the server container runs.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `curl` cannot connect although the container runs | The server binds `127.0.0.1` inside the container (the default command). Override it with `--bind 0.0.0.0:8090 --allow-non-loopback` and an auth mode. |
+| `refusing non-loopback bind with --auth none` | Add `--auth bearer --api-keys-file ...` or `--auth oidc ...`. |
+| `--api-keys-file is required` or a file-not-found error for the keys file | The bind mount path is wrong. Mount the file read-only at the path you pass to `--api-keys-file`. |
+| Permission denied writing to `/data/runs` | A bind-mounted host directory is not writable by UID `10001`. Use a named volume, or change the directory's owner. |
+| The build fails compiling `aws-lc-sys` | The default features need a C toolchain, which the builder stage installs. If you changed the builder image, add `cmake` and `clang`, or build without the `sqs` feature. |
+| The build runs out of memory | A Rust release build with every feature is memory-hungry. Raise Docker's memory limit, or build fewer features. |
+
+## Next
+
+- [Deploy on Kubernetes](/SystemCircuit/guides/kubernetes-helm/)
+- [Secure the server](/SystemCircuit/guides/secure-the-server/)
+- [Installation](/SystemCircuit/start/installation/)

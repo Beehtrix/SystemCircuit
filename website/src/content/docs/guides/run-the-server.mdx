@@ -1,0 +1,191 @@
+---
+title: Run the server
+description: Start sc serve on your machine, send it OTLP traces and vendor exports over HTTP, and read runs, comparisons, and simulations through the v1 API.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+`sc serve` runs the HTTP v1 API and an OTLP/HTTP trace receiver. Use it when traces should arrive continuously (from an OpenTelemetry Collector or an exporter) instead of as files, or when a tool such as the React explorer should read runs over HTTP. This guide runs it locally; [Secure the server](/SystemCircuit/guides/secure-the-server/) covers authentication and network exposure.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- `curl` to try the API. On Windows, use `curl.exe` in PowerShell so that you do not get the `Invoke-WebRequest` alias.
+
+## Steps
+
+<Steps>
+
+1. **Start the server.**
+
+   ```bash
+   sc serve --store .systemcircuit/runs
+   ```
+
+   With no options, the server listens on `127.0.0.1:8090`, uses the store `.systemcircuit/runs`, and runs with `--auth none`. It prints nothing on startup and keeps running until you press Ctrl+C. In this mode every request belongs to the tenant `local`, which is the root of the store, so runs you imported with `sc import` into the same store are visible over HTTP too.
+
+   Use `--bind 127.0.0.1:<port>` to listen on another port. Binding to a non-loopback address needs `--allow-non-loopback` and authentication; see [Secure the server](/SystemCircuit/guides/secure-the-server/).
+
+2. **Check that it is up.**
+
+   In a second terminal:
+
+   ```bash
+   curl -s http://127.0.0.1:8090/v1/health
+   ```
+
+   ```json
+   {"status":"ok","schema_version":"1.0.0"}
+   ```
+
+   `/v1/health` never requires authentication, so you can use it for liveness and readiness probes.
+
+3. **Send an OTLP trace.**
+
+   `POST /v1/traces` accepts OTLP/JSON or OTLP protobuf, raw or gzip-compressed, and stores the result synchronously. Name the run with the `x-systemcircuit-run-id` header, or leave it out and the server generates a name such as `otlp-1796025392609459-e1fda745cfb4`.
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   curl -s -i -X POST http://127.0.0.1:8090/v1/traces \
+     -H "Content-Type: application/json" \
+     -H "x-systemcircuit-run-id: order-csharp" \
+     --data-binary @fixtures/migration/traces/csharp-order-gold.otlp.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   curl.exe -s -i -X POST http://127.0.0.1:8090/v1/traces `
+     -H "Content-Type: application/json" `
+     -H "x-systemcircuit-run-id: order-csharp" `
+     --data-binary "@fixtures/migration/traces/csharp-order-gold.otlp.json"
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   ```text
+   HTTP/1.1 200 OK
+   content-type: application/json
+   x-systemcircuit-run-id: order-csharp
+
+   {"partialSuccess":{}}
+   ```
+
+4. **Import a vendor export asynchronously.**
+
+   `POST /v1/imports` takes any format `sc import` understands except a prebuilt `GraphSnapshot`, through the `format` query parameter (default `auto`). It answers `202 Accepted` with a job, and the import runs in the background. Send an `Idempotency-Key` header (up to 256 bytes) so that a retried request returns the same job instead of importing twice.
+
+   ```bash
+   curl -s -X POST "http://127.0.0.1:8090/v1/imports?format=datadog" \
+     -H "Idempotency-Key: incident-409-dd" \
+     -H "x-systemcircuit-run-id: incident-409-dd" \
+     --data-binary @fixtures/synthetic/vendors/datadog.json
+   ```
+
+   ```json
+   {"job_id":"job-1796024825738469","run_id":"incident-409-dd","status":"queued"}
+   ```
+
+   Poll the job until `status` is `succeeded` or `failed`:
+
+   ```bash
+   curl -s http://127.0.0.1:8090/v1/jobs/job-1796024825738469
+   ```
+
+   ```json
+   {"job_id":"job-1796024825738469","run_id":"incident-409-dd","status":"succeeded","trace_ids":["dd77b34da6a3ce929d0e0e4736000001"],"error":null}
+   ```
+
+   Job records are stored with the runs, so they survive a server restart.
+
+5. **Read runs and graphs.**
+
+   ```bash
+   curl -s http://127.0.0.1:8090/v1/runs
+   curl -s http://127.0.0.1:8090/v1/runs/order-csharp/manifest
+   curl -s http://127.0.0.1:8090/v1/runs/order-csharp/graphs/9575f068b38234b07c60574fd7144489
+   ```
+
+   The graph endpoint returns the same `graph`, `critical_path`, and `attribution` objects as `sc graph`. Take the trace ID from the manifest's artifact names or from the import response.
+
+6. **Compare and simulate over HTTP.**
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:8090/v1/comparisons \
+     -H "Content-Type: application/json" \
+     -d '{"baseline_run_id":"order-csharp-baseline","candidate_run_id":"order-rust-candidate"}'
+   ```
+
+   The body can also carry a `mapping` array in the same shape as a mapping file. For `POST /v1/simulations`, see [Simulate a fix](/SystemCircuit/guides/what-if-simulation/#simulate-through-the-http-api).
+
+7. **Stop the server.**
+
+   Press Ctrl+C in the terminal where it runs.
+
+</Steps>
+
+## Endpoints
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /v1/health` | Health check. Never authenticated. |
+| `POST /v1/traces` | OTLP/HTTP receiver (JSON or protobuf, optional gzip). |
+| `POST /v1/imports?format=<fmt>` | Asynchronous import of any supported telemetry format. |
+| `GET /v1/jobs/{job_id}` | Status of an import job. |
+| `POST /v1/events/cloudevents` | Ingest a CloudEvents v1.0 envelope whose `data` holds telemetry. |
+| `GET /v1/runs` | List runs of the caller's tenant. |
+| `GET /v1/runs/{run_id}/manifest` | Run manifest with SHA-256 digests. |
+| `GET /v1/runs/{run_id}/graphs/{trace_id}` | Graph, critical path, and attribution for one trace. |
+| `GET /v1/evidence/{run_id}` | Manifest plus an integrity check result. |
+| `POST /v1/comparisons` | Compare two runs. |
+| `POST /v1/simulations` | Fixed-DAG what-if simulation. |
+| `POST /v1/experiments/plans`, `POST /v1/experiments/{experiment_id}/execute` | Policy-gated experiments. |
+| `GET /v1/plugins` | Adapters, storage backends, and event brokers compiled in. |
+
+See the [HTTP API reference](/SystemCircuit/reference/http-api/) for request and response schemas.
+
+## Send traces from an OpenTelemetry Collector
+
+Point an `otlphttp` exporter at `/v1/traces`. The reference gateway configuration [`deploy/otel-collector/multi-vendor-100k-rps.yaml`](https://github.com/Manish0Jha/SystemCircuit/blob/main/deploy/otel-collector/multi-vendor-100k-rps.yaml) uses:
+
+```yaml
+exporters:
+  otlphttp/systemcircuit:
+    traces_endpoint: "http://127.0.0.1:8090/v1/traces"
+    encoding: proto
+    compression: gzip
+```
+
+Each export request becomes one run. Tail-sample in the Collector so that only interesting traces (errors, slow requests) reach SystemCircuit.
+
+<Aside type="caution">
+The reference Collector configuration is an untested design target for 100,000 requests per second; it has not been load-tested. Its default endpoint uses port 8090, while the Helm chart's Service listens on port 80. Adjust `SYSTEMCIRCUIT_TRACES_ENDPOINT` to match your Service. Its `X-SystemCircuit-Tenant` header is ignored by the server: the tenant always comes from the credentials.
+</Aside>
+
+## Expected result
+
+`GET /v1/health` returns `{"status":"ok",...}`, traces posted to `/v1/traces` appear in `GET /v1/runs`, and import jobs reach `succeeded`.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `refusing to bind to non-loopback address` | You passed a non-loopback `--bind` without `--allow-non-loopback`. See [Secure the server](/SystemCircuit/guides/secure-the-server/). |
+| `curl: (7) Failed to connect` | The server is not running or listens on another port. Check the `--bind` value. |
+| A job ends with `unable to auto-detect telemetry format from JSON payload` | Pass `?format=<vendor>`. Prebuilt `GraphSnapshot` files cannot be imported over HTTP; use `sc import` for those. |
+| `413` response | The body is larger than 10 MiB, or the import exceeds a span or trace limit. Split the file. |
+| `400` with `INVALID_RUN_ID` | The `x-systemcircuit-run-id` value contains characters other than letters, digits, `.`, `_`, and `-`. |
+| `404` with `RUN_NOT_FOUND` | The run does not exist for this tenant. With authentication on, runs are stored per tenant and are not visible to other tenants or to the CLI's default store root. |
+| `401` with `UNAUTHORIZED` | The server runs with `--auth bearer` or `--auth oidc`. Send `Authorization: Bearer <token>`. |
+
+## Next
+
+- [Secure the server](/SystemCircuit/guides/secure-the-server/)
+- [Ingest from a message bus](/SystemCircuit/guides/worker-and-event-buses/)
+- [Server configuration reference](/SystemCircuit/reference/server-configuration/)

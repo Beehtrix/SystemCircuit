@@ -23,3 +23,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Default local run store (`sc import` / `sc serve` without --store)
+/.systemcircuit/

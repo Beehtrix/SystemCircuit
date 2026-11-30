@@ -1,0 +1,140 @@
+---
+title: Installation
+description: Install the sc CLI from a GitHub release archive or build it from source with Cargo, including the opt-in cloud features.
+---
+
+import { Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+You can install `sc` in two ways: download a prebuilt binary from a GitHub release, or build it from source with Cargo. Both give you the same offline CLI. Build from source if you need the opt-in cloud storage, OIDC, or event-bus backends, or a platform the release does not cover.
+
+## Download a release binary
+
+The current release is [`v0.1.0-alpha.0`](https://github.com/Manish0Jha/SystemCircuit/releases/tag/v0.1.0-alpha.0), published as a pre-release. It contains these assets:
+
+| Asset | Contents |
+| :--- | :--- |
+| `sc-linux-x86_64.tar.gz` | `sc` for Linux x86-64, plus `LICENSE` and `NOTICE` |
+| `sc-macos-arm64.tar.gz` | `sc` for macOS on Apple silicon, plus `LICENSE` and `NOTICE` |
+| `sc-macos-x86_64.tar.gz` | `sc` for macOS on Intel, plus `LICENSE` and `NOTICE` |
+| `sc-windows-x86_64.zip` | `sc.exe` for Windows x86-64, plus `LICENSE` and `NOTICE` |
+| `systemcircuit-ui.tar.gz` | Static build of the React web explorer (`ui/`) |
+| `systemcircuit-sbom.cdx.json` | CycloneDX software bill of materials |
+| `SHA256SUMS.txt` | SHA-256 checksums for the files above |
+
+All release binaries are built with default features, so they are fully offline: no cloud storage, event-bus, or OIDC backends. The release workflow also defines a Linux build with those features (`sc-linux-x86_64-cloud`), but `v0.1.0-alpha.0` does not include it. To get those backends, [build from source](#build-from-source) or use the [Docker image build](/SystemCircuit/guides/docker/).
+
+<Tabs syncKey="os">
+<TabItem label="Linux">
+
+```bash
+curl -LO https://github.com/Manish0Jha/SystemCircuit/releases/download/v0.1.0-alpha.0/sc-linux-x86_64.tar.gz
+curl -LO https://github.com/Manish0Jha/SystemCircuit/releases/download/v0.1.0-alpha.0/SHA256SUMS.txt
+sha256sum --check --ignore-missing SHA256SUMS.txt
+tar -xzf sc-linux-x86_64.tar.gz
+sudo install sc-linux-x86_64/sc /usr/local/bin/sc
+```
+
+</TabItem>
+<TabItem label="macOS">
+
+Use `sc-macos-arm64` on Apple silicon and `sc-macos-x86_64` on Intel Macs.
+
+```bash
+curl -LO https://github.com/Manish0Jha/SystemCircuit/releases/download/v0.1.0-alpha.0/sc-macos-arm64.tar.gz
+curl -LO https://github.com/Manish0Jha/SystemCircuit/releases/download/v0.1.0-alpha.0/SHA256SUMS.txt
+shasum -a 256 sc-macos-arm64.tar.gz   # compare with the matching line in SHA256SUMS.txt
+tar -xzf sc-macos-arm64.tar.gz
+sudo install sc-macos-arm64/sc /usr/local/bin/sc
+```
+
+</TabItem>
+<TabItem label="Windows">
+
+```powershell
+$base = "https://github.com/Manish0Jha/SystemCircuit/releases/download/v0.1.0-alpha.0"
+Invoke-WebRequest "$base/sc-windows-x86_64.zip" -OutFile sc-windows-x86_64.zip
+Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile SHA256SUMS.txt
+Get-FileHash .\sc-windows-x86_64.zip -Algorithm SHA256   # compare with SHA256SUMS.txt
+Expand-Archive .\sc-windows-x86_64.zip -DestinationPath "$HOME\systemcircuit"
+$env:PATH += ";$HOME\systemcircuit"
+```
+
+The last line adds `sc.exe` to `PATH` for the current session only.
+
+</TabItem>
+</Tabs>
+
+If you use the GitHub CLI, `gh release download v0.1.0-alpha.0 --repo Manish0Jha/SystemCircuit` downloads all assets at once.
+
+## Build from source
+
+You need:
+
+- **Rust 1.89 or later** for the default build (`rustc --version`).
+- **Git**, to clone the repository.
+
+```bash
+git clone https://github.com/Manish0Jha/SystemCircuit.git
+cd SystemCircuit
+cargo build --release -p systemcircuit-cli
+```
+
+The binary is written to `target/release/sc` (`target\release\sc.exe` on Windows). Copy it onto your `PATH`, or call it by path.
+
+You can also run the CLI without a separate build step:
+
+```bash
+cargo run -p systemcircuit-cli -- version
+```
+
+The default build adds no cloud SDK, HTTP client, or TLS crates. It does not need network access at runtime.
+
+### Optional cloud features
+
+Cloud storage, OIDC authentication, and event-bus backends are opt-in Cargo features on the `systemcircuit-cli` crate:
+
+| Feature | Adds |
+| :--- | :--- |
+| `cloud-aws`, `cloud-azure`, `cloud-gcp` | S3 and S3-compatible storage, Azure Blob Storage, Google Cloud Storage |
+| `cloud-storage` | All three storage backends |
+| `nats`, `kafka`, `eventhubs`, `eventgrid`, `sqs`, `pubsub` | Individual event-bus backends for `sc serve --events` and `sc worker` |
+| `event-buses` | All event-bus backends |
+| `oidc` | OIDC/JWT authentication for `sc serve` |
+
+For example, to build with every backend:
+
+```bash
+cargo build --release -p systemcircuit-cli --features "cloud-storage,oidc,event-buses"
+```
+
+<Aside type="caution" title="Extra toolchain requirements">
+- The `sqs` feature (included in `event-buses`) needs **Rust 1.94 or later**. The 1.89 minimum applies to the default build only.
+- The `sqs`, `eventgrid`, `pubsub`, `oidc`, and cloud storage features pull in `aws-lc-rs`, which compiles C code. Install a C compiler (and CMake if the build asks for it). The `kafka` and `eventhubs` features use a pure-Rust client and need no `librdkafka`.
+</Aside>
+
+If you use a storage or broker URI whose feature was not compiled in, `sc` fails with an error that names the feature to enable. See [Cargo features](/SystemCircuit/reference/cargo-features/) for the full list.
+
+<Aside type="note">
+These backends are verified against local emulators only (LocalStack, Azurite, fake-gcs-server, Redpanda, NATS JetStream, the Pub/Sub emulator). They have not been run against real AWS, Azure, or GCP services.
+</Aside>
+
+## Container image
+
+The repository includes a multi-stage [`Dockerfile`](https://github.com/Manish0Jha/SystemCircuit/blob/main/Dockerfile). By default it compiles in `cloud-storage,oidc,event-buses`; pass `--build-arg CARGO_FEATURES=""` for a minimal offline image. The `v0.1.0-alpha.0` release does not ship a published container image, so build it yourself. See [Run with Docker](/SystemCircuit/guides/docker/).
+
+## Check the installation
+
+```bash
+sc version
+```
+
+```json
+{"cli_version":"0.1.0-alpha.0","schema_version":"1.0.0"}
+```
+
+`sc plugins` lists the telemetry adapters, storage backends, and event brokers that the binary knows about.
+
+## Next steps
+
+- [Quickstart](/SystemCircuit/start/quickstart/): run the CLI against the repository's sample traces.
+- [CLI reference](/SystemCircuit/reference/cli/): every command and flag.

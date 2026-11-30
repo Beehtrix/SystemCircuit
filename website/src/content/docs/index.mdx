@@ -1,0 +1,166 @@
+---
+title: SystemCircuit
+description: Open-source critical-path analysis for distributed systems. Find which operations set your latency, compare releases, and test a fix before you build it.
+template: splash
+editUrl: false
+lastUpdated: false
+pagefind: false
+hero:
+  title: Find the spans that actually set your latency.
+  tagline: SystemCircuit reads the OpenTelemetry traces you already collect, works out each request's critical path, and lets you compare releases and test a fix before you build it. Open source, written in Rust, runs on your laptop.
+  actions:
+    - text: Try the 5-minute quickstart
+      link: /SystemCircuit/start/quickstart/
+      icon: right-arrow
+    - text: View on GitHub
+      link: https://github.com/Manish0Jha/SystemCircuit
+      icon: github
+      variant: minimal
+---
+
+import { LinkCard, CardGrid } from '@astrojs/starlight/components';
+
+<section class="sc-section">
+
+## A waterfall shows everything. A critical path shows what to fix.
+
+<p class="sc-lede">
+In the trace above, the four spans add up to 140 ms, but the request took 100 ms because
+inventory and payment run in parallel. Payment finishes 30 ms before anything waits for it.
+Making it faster changes nothing. SystemCircuit works this out from the dependencies recorded in the trace.
+</p>
+
+<table class="sc-spans">
+	<thead>
+		<tr><th>Operation</th><th>Service</th><th class="num">Duration</th><th>Critical path</th><th class="num">Slack</th></tr>
+	</thead>
+	<tbody>
+		<tr class="is-critical"><td>order.setup</td><td>order-api</td><td class="num">10 ms</td><td>Yes</td><td class="num">0 ms</td></tr>
+		<tr class="is-critical"><td>order.inventory</td><td>inventory-service</td><td class="num">70 ms</td><td>Yes</td><td class="num">0 ms</td></tr>
+		<tr><td>order.payment</td><td>payment-service</td><td class="num">40 ms</td><td>No</td><td class="num">30 ms</td></tr>
+		<tr class="is-critical"><td>order.finalize</td><td>order-api</td><td class="num">20 ms</td><td>Yes</td><td class="num">0 ms</td></tr>
+	</tbody>
+	<tfoot>
+		<tr><td colspan="2">Request</td><td class="num">100 ms</td><td colspan="2">Critical path 100 ms, spans sum 140 ms</td></tr>
+	</tfoot>
+</table>
+
+</section>
+
+<section class="sc-section">
+
+## Test the fix before you write it.
+
+<p class="sc-lede">
+Change one operation's duration and SystemCircuit replays the same dependency graph. Results
+are labelled as simulated, and it tells you when a different branch becomes the bottleneck.
+</p>
+
+| If you make… | Request latency | What happens |
+| :--- | ---: | :--- |
+| payment 40 ms → 10 ms | 100 ms → 100 ms | Nothing. Payment was never on the critical path. |
+| inventory 70 ms → 40 ms | 100 ms → 70 ms | 30 ms saved. |
+| inventory 70 ms → 20 ms | 100 ms → 70 ms | Still 70 ms: payment becomes the bottleneck (`path_switched: true`). |
+
+```bash
+sc simulate --run checkout --node branch_a --duration-ms 40
+```
+
+</section>
+
+<section class="sc-section">
+
+## What you can do with it
+
+<div class="sc-capabilities">
+	<div class="sc-capability">
+		<h3>Import the traces you have</h3>
+		<div>
+			<p>OTLP (JSON or Protobuf, gzip), plus exports from Datadog, Elastic APM, Grafana Tempo, New Relic, Azure Kusto, Splunk, and Google Chronicle. Sensitive keys are redacted on the way in.</p>
+			<code class="sc-cmd">{"sc import trace.otlp.json --run v2"}</code>
+		</div>
+	</div>
+	<div class="sc-capability">
+		<h3>See what sets latency</h3>
+		<div>
+			<p>Exact critical path, per-operation slack, and exclusive time that never double counts. Clock skew, missing parents, and gaps are flagged instead of hidden.</p>
+			<code class="sc-cmd">{"sc graph --run v2"}</code>
+		</div>
+	</div>
+	<div class="sc-capability">
+		<h3>Compare releases and languages</h3>
+		<div>
+			<p>Line up operations across versions or a rewrite (say C# to Rust), including one-to-many mappings, with warnings for unmatched work, workload mismatches, and error-rate changes.</p>
+			<code class="sc-cmd">{"sc compare --baseline v1 --candidate v2"}</code>
+		</div>
+	</div>
+	<div class="sc-capability">
+		<h3>Run safe experiments</h3>
+		<div>
+			<p>Policy-gated A/B runs with behaviour-parity checks, interleaved repeats, and bootstrap confidence intervals. Denied by default unless the environment is allow-listed.</p>
+			<code class="sc-cmd">{"sc experiment plan manifest.json"}</code>
+		</div>
+	</div>
+	<div class="sc-capability">
+		<h3>Serve a team</h3>
+		<div>
+			<p>An HTTP API and OTLP receiver with API-key or OIDC auth, per-tenant isolation and rate limits, optional S3/Azure/GCS storage, and an ingest worker for Kafka, NATS, SQS, and Pub/Sub.</p>
+			<code class="sc-cmd">{"sc serve --auth bearer --api-keys-file keys.json"}</code>
+		</div>
+	</div>
+</div>
+
+</section>
+
+<section class="sc-section">
+
+## Works alongside the tools you already run
+
+<p class="sc-lede">
+SystemCircuit is not a trace store, dashboard, or alerting system. Keep Jaeger, Tempo, Datadog, or
+whatever you use today. Export a trace, or point the OTLP collector at SystemCircuit, and use it
+when you need an answer about where time goes. The explorer links straight back to the trace in
+your vendor's UI.
+</p>
+
+<LinkCard title="How it compares with Jaeger, Tempo, SigNoz, Coroot, and Pyroscope" href="/SystemCircuit/compare/alternatives/" />
+
+</section>
+
+<section class="sc-section">
+
+## Honest about what is verified
+
+<p class="sc-lede">
+SystemCircuit is an early alpha (0.1.0-alpha.0). Every feature on this site carries one of three
+labels, and the status page lists each component.
+</p>
+
+<ul class="sc-levels">
+	<li><span class="sc-dot full" aria-hidden="true"></span><span><strong>Tested.</strong> The core engine, CLI, importers, server auth and tenancy, and the Rust, .NET, Node, and Python helper SDKs are covered by automated tests.</span></li>
+	<li><span class="sc-dot" aria-hidden="true"></span><span><strong>Verified against emulators.</strong> S3, Azure Blob, and GCS storage, and the NATS, Kafka, SQS, and Pub/Sub ingest worker pass integration tests against local emulators, not yet against real cloud accounts.</span></li>
+	<li><span class="sc-dot none" aria-hidden="true"></span><span><strong>Implemented, not yet verified.</strong> Azure Event Hubs over TLS, GKE Workload Identity tokens, a Helm install on a live cluster, and the 100k requests-per-second gateway design.</span></li>
+</ul>
+
+<p class="sc-lede">
+Known limitation: SystemCircuit treats parent/child nesting as containment, not as a dependency.
+Ordering between sibling spans comes from OpenTelemetry span links (optionally typed with a
+`systemcircuit.edge.kind` link attribute), so a trace made only of plain parent/child spans does not
+yet produce a complete critical path.
+</p>
+
+<LinkCard title="Project status, component by component" href="/SystemCircuit/operate/status/" />
+
+</section>
+
+<section class="sc-section">
+
+## Learn it, use it, help build it
+
+<CardGrid>
+	<LinkCard title="Learn" description="Critical paths, slack, attribution, and why summed p95s mislead." href="/SystemCircuit/learn/concepts/" />
+	<LinkCard title="Use" description="Step-by-step guides from importing a trace to deploying on Kubernetes." href="/SystemCircuit/guides/import-traces/" />
+	<LinkCard title="Contribute" description="Set up the repo, run the tests, and pick up an untested backend." href="/SystemCircuit/contribute/overview/" />
+</CardGrid>
+
+</section>

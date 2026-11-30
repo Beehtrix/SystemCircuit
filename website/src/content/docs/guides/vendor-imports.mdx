@@ -1,0 +1,112 @@
+---
+title: Import vendor exports
+description: Import a trace exported from Datadog, Elastic, Grafana Tempo, New Relic, Kusto, Splunk, or Chronicle and analyze it like any OTLP trace.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Use this guide when the slow trace you care about already lives in an observability or SIEM platform. You export it as JSON, import it with `sc import --format <vendor>`, and get the same graph, critical path, and slack as for an OTLP trace. Nothing is sent back to the vendor.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- A JSON export of one or more traces. The repository has a small synthetic example per vendor in [`fixtures/synthetic/vendors/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/fixtures/synthetic/vendors); the commands below use them.
+
+## Supported formats
+
+Every adapter accepts the file raw or gzip-compressed. The `--format` value is the name in the first column.
+
+| `--format` | Source | Expected JSON shape |
+| --- | --- | --- |
+| `datadog` | Datadog APM traces | `{"spans": [...]}` or a top-level array of spans with `trace_id`, `span_id`, `parent_id`, `service`, `name`, `resource`, `start`, `duration` |
+| `elastic` | Elastic APM / Elasticsearch search response | `{"hits": {"hits": [{"_source": {...}}]}}` with `trace.id`, `span` or `transaction`, `parent.id` |
+| `grafana` | Grafana Tempo | OTLP/JSON (`resourceSpans`) |
+| `newrelic` | New Relic distributed tracing | `{"spans": [...]}` or an array, with `trace.id`, `id`, `parent.id`, `timestamp`, `duration.ms` |
+| `kusto` | Azure Data Explorer / Application Insights KQL export | `{"rows": [...]}` or an array, with `operation_Id`, `id`, `operation_ParentId`, `timestamp`, `duration` |
+| `splunk` | Splunk SPL JSON export | `{"results": [...]}` or an array, with `trace_id`, `span_id`, `parent_id`, `_time`, `duration_ms` |
+| `chronicle` | Google Chronicle UDM events | `{"events": [...]}` with `additional.fields.trace_id`, `parent_span_id`, `duration_ms` |
+
+Run `sc plugins` to list the adapters compiled into your binary.
+
+## Steps
+
+<Steps>
+
+1. **Export the trace from your platform as JSON.**
+
+   Export the spans of the trace (or traces) you want to study, in the shape shown in the table. Keep the file under 10 MiB; larger files are rejected.
+
+2. **Import it with the matching format.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc import ./fixtures/synthetic/vendors/datadog.json --format datadog --run incident-409-dd
+   sc import ./fixtures/synthetic/vendors/kusto.json   --format kusto   --run incident-409-adx
+   sc import ./fixtures/synthetic/vendors/splunk.json  --format splunk  --run incident-409-splunk
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc import ./fixtures/synthetic/vendors/datadog.json --format datadog --run incident-409-dd
+   sc import ./fixtures/synthetic/vendors/kusto.json   --format kusto   --run incident-409-adx
+   sc import ./fixtures/synthetic/vendors/splunk.json  --format splunk  --run incident-409-splunk
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   Each command prints the run ID and the trace IDs it found, for example `"trace_ids":["dd77b34da6a3ce929d0e0e4736000001"]` for the Datadog sample.
+
+   If you leave out `--format`, `sc` uses `auto` and detects the format from the JSON shape. Auto-detection works for all seven samples, but naming the format gives you a clearer error if the file is not what you expect.
+
+3. **Add context that the export does not carry.**
+
+   Vendor exports usually have no source revision or workload ID, so they are recorded as `unknown`. Pass them yourself if you plan to compare runs:
+
+   ```bash
+   sc import ./fixtures/synthetic/vendors/datadog.json --format datadog --run checkout-v41 --source-revision v41 --workload-id prod-checkout
+   ```
+
+4. **Read the critical path.**
+
+   ```bash
+   sc graph --run incident-409-dd
+   ```
+
+   Look at `critical_path.critical_path_node_ids`, the `slack_ns` of each entry in `critical_path.node_timings`, and the `warnings` arrays. See [Import traces](/SystemCircuit/guides/import-traces/) for what each field means.
+
+5. **Jump back to the raw logs (optional).**
+
+   The React explorer can build a link from a trace back to the same trace in Datadog, Kibana, Grafana, Chronicle, New Relic, Kusto, or Splunk. You set the base URL of your instance in the explorer; only `http:` and `https:` URLs are accepted. See [Explore a trace in the browser](/SystemCircuit/guides/web-explorer/).
+
+</Steps>
+
+<Aside type="note">
+The Chronicle adapter turns security results into warnings. If an event has a `securityResult` with action `BLOCK` or `ALERT`, the import reports a `CHRONICLE_SECURITY_EVENT` warning for that span, for example `Credential stuffing signature matched rule SEC-401`.
+</Aside>
+
+## Expected result
+
+Each import exits with code 0 and creates a run that `sc graph`, `sc compare`, `sc simulate`, and `sc view` can use exactly like an OTLP run.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `invalid Splunk JSON payload: data did not match any variant of untagged enum SplunkPayload` (or the same for another vendor) | The file does not match the shape for the `--format` you passed. Check the table, or try `--format auto`. |
+| `unable to auto-detect telemetry format from JSON payload` | Auto-detection did not recognize the shape. Pass `--format` explicitly, or reshape the export to match the table. |
+| `run already exists: <run>` | Pick a new `--run` value. |
+| Some attributes from the export are missing | Attributes outside the allowlist, and any key that looks sensitive, are removed on import. Span names, services, timings, and parent links are kept. |
+| `sc compare` reports `COMPARISON_WORKLOAD_MISMATCH` against `unknown` | You imported one side without `--workload-id`. Re-import with the same workload ID on both sides. |
+
+## Next
+
+- [Compare two releases](/SystemCircuit/guides/compare-releases/)
+- [Explore a trace in the browser](/SystemCircuit/guides/web-explorer/)
+- [CLI reference](/SystemCircuit/reference/cli/)

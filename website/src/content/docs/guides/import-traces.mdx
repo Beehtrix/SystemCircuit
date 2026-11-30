@@ -1,0 +1,181 @@
+---
+title: Import traces
+description: Load an OTLP/JSON trace file into the local run store, then read the critical path, slack, and warnings that sc computed for it.
+---
+
+import { Steps, Tabs, TabItem, Aside, FileTree } from '@astrojs/starlight/components';
+
+This guide shows you how to turn a trace file into a stored run that every other `sc` command can read. You import the file once; `sc graph`, `sc compare`, `sc simulate`, `sc view`, and `sc export` then work from the stored run.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- A trace file. `sc import` accepts:
+  - OTLP/JSON (`resourceSpans`), raw or gzip-compressed.
+  - A JSON export from Datadog, Elastic, Grafana Tempo, New Relic, Kusto, Splunk, or Chronicle. See [Import vendor exports](/SystemCircuit/guides/vendor-imports/).
+  - A prebuilt `GraphSnapshot` v1 JSON document, such as [`fixtures/synthetic/worked_example.json`](https://github.com/Manish0Jha/SystemCircuit/blob/main/fixtures/synthetic/worked_example.json).
+- A clone of the repository if you want to follow along with the sample traces. Run the commands from the repository root.
+
+The examples use [`fixtures/migration/traces/csharp-order-gold.otlp.json`](https://github.com/Manish0Jha/SystemCircuit/blob/main/fixtures/migration/traces/csharp-order-gold.otlp.json), one OTLP/JSON trace of a `POST /orders` request against a C# service.
+
+## Steps
+
+<Steps>
+
+1. **Choose a run ID.**
+
+   A run ID names the import in the store. It may contain only letters, digits, `.`, `_`, and `-`, and it must be unique in the store: `sc import` refuses to overwrite an existing run. Use something you can recognize later, such as `orders-api-v2.3.1` or `pr-1842-candidate`.
+
+2. **Import the file.**
+
+   Pass `--source-revision` (for example a Git commit) and `--workload-id` (the load or scenario you ran). Both are optional, but `sc compare` uses the workload ID to warn you when you compare runs from different workloads.
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json \
+     --run order-csharp-baseline \
+     --source-revision csharp-v1 \
+     --workload-id synthetic-order-v1
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json `
+     --run order-csharp-baseline `
+     --source-revision csharp-v1 `
+     --workload-id synthetic-order-v1
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   `sc import` prints one line of JSON. Formatted, it looks like this:
+
+   ```json
+   {
+     "manifest_artifacts": {
+       "analysis/9575f068b38234b07c60574fd7144489.attribution.json": "07795c72…",
+       "analysis/9575f068b38234b07c60574fd7144489.path.json": "687d0dc2…",
+       "graphs/9575f068b38234b07c60574fd7144489.json": "73a6d1bb…",
+       "traces/input.json": "2d8b5859…"
+     },
+     "run_id": "order-csharp-baseline",
+     "schema_version": "1.0.0",
+     "source_revision": "csharp-v1",
+     "trace_ids": ["9575f068b38234b07c60574fd7144489"],
+     "warnings": [],
+     "workload_id": "synthetic-order-v1"
+   }
+   ```
+
+   `trace_ids` lists every trace found in the file. The digests (shortened here) are SHA-256 hashes that `sc` checks every time it reads the run.
+
+3. **Check the warnings.**
+
+   An empty `warnings` array means the trace was complete and consistent. Warnings do not stop the import; they tell you where the data is weaker. Each warning has a `code`, a `message`, and the affected `node_ids`. Codes you may see on import include:
+
+   | Code | Meaning |
+   | --- | --- |
+   | `MISSING_PARENT_SPAN` | A span names a parent that is not in the file. The graph is partial. |
+   | `DUPLICATE_SPAN_ID` | The same span ID appears more than once. Duplicates are removed. |
+   | `CLOCK_SKEW_DETECTED` | A child span starts before its parent or ends after it. |
+   | `UNKNOWN_TIME_GAP` | A wait of more than 1 ms between dependent spans, or inside a span of unknown kind or status, that no span explains. |
+
+4. **Read the critical path.**
+
+   ```bash
+   sc graph --run order-csharp-baseline
+   ```
+
+   The output has three parts: `graph` (the nodes and edges), `critical_path`, and `attribution`. For this trace the important fields of `critical_path` are:
+
+   ```json
+   {
+     "critical_path_node_ids": ["8e6cd85c6869a4f1"],
+     "critical_path_duration_ns": 24174100,
+     "observed_wall_duration_ns": 25618600,
+     "unexplained_gap_ns": 1444500,
+     "completeness": "complete"
+   }
+   ```
+
+   `node_timings` gives each node's duration and slack. Slack is how much a node could grow before it delays the request:
+
+   | Node | Operation | Duration (ns) | Slack (ns) | On critical path |
+   | --- | --- | ---: | ---: | --- |
+   | `8e6cd85c6869a4f1` | `order.inventory` | 24,174,100 | 0 | yes |
+   | `be18f16b52b69bed` | `order.payment` | 23,366,900 | 807,200 | no |
+   | `8809a52b41f5df7c` | `order.persist` | 19,700 | 24,154,400 | no |
+   | `1a83cf5d5f4cf496` | `order.validate` | 3,300 | 24,170,800 | no |
+   | `f846d44f215118b5` | `order.create` | 25,618,600 | 22,752,600 | no |
+
+   The inventory check runs in parallel with payment and is 0.8 ms slower, so it is the bottleneck. `order.create` is the parent span; parent-child containment is not a blocking dependency, so the parent itself is not on the path. To learn how the path is computed, read [Critical path and slack](/SystemCircuit/learn/critical-path/).
+
+   If the file holds more than one trace, `sc graph` shows the first trace ID in sorted order. Pass `--trace <trace_id>` to pick another one.
+
+5. **Export a verified copy (optional).**
+
+   To attach the run to a ticket or move it to another machine, export it. `sc export` re-checks every SHA-256 digest before it copies anything.
+
+   ```bash
+   sc export --run order-csharp-baseline --out ./order-csharp-baseline-bundle
+   ```
+
+</Steps>
+
+## Where runs are stored
+
+By default `sc` writes runs to `.systemcircuit/runs` in the current directory. Add `--store <dir>` to every command to use another directory; the commands that read a run need the same `--store` value as the import. A run looks like this:
+
+<FileTree>
+
+- .systemcircuit/runs/
+  - order-csharp-baseline/
+    - manifest.json SHA-256 digest of every artifact
+    - traces/
+      - input.json the original file, after redaction
+    - graphs/
+      - 9575f068b38234b07c60574fd7144489.json GraphSnapshot
+    - analysis/
+      - 9575f068b38234b07c60574fd7144489.path.json critical path
+      - 9575f068b38234b07c60574fd7144489.attribution.json attribution
+
+</FileTree>
+
+Do not edit these files. If any byte changes, every later read fails with an integrity error.
+
+<Aside type="note">
+Before anything is stored, `sc import` removes attributes whose keys contain `authorization`, `cookie`, `password`, `token`, `secret`, `connection_string`, `user_id`, `body`, or `payload`, and keeps only an allowlist of attributes. Size limits apply too: 10 MiB per file, 1,000 traces, 10,000 spans per trace, and 50,000 spans in total. See [Security](/SystemCircuit/operate/security/).
+</Aside>
+
+## Expected result
+
+`sc import` exits with code 0 and prints the run ID and trace IDs, and `sc graph --run <run>` prints the graph, critical path, and attribution for the first trace.
+
+## Troubleshooting
+
+| Error | Cause and fix |
+| --- | --- |
+| `run already exists: <run>` | Run IDs are unique per store. Pick a new `--run` value or use a different `--store`. |
+| `identifier must not contain path separators` | The run ID contains `/` or `\`. Use only letters, digits, `.`, `_`, and `-`. |
+| `unable to auto-detect telemetry format from JSON payload` | The file is valid JSON but not a format `sc` recognizes. If it is a vendor export, pass `--format <vendor>`. |
+| `invalid JSON telemetry payload during auto-detection: expected ...` | The file is not valid JSON, or it was cut off. |
+| `validation error: missing or empty traceId` | A span has no trace ID. Re-export the trace. |
+| `validation error: negative duration: ...` | A span ends before it starts. Fix the exporter or the clock source. |
+| `validation error: cycle detected in execution graph` | Parent links form a loop. `sc` refuses to build a graph from it. |
+| `failed to read manifest for run '<run>'` | The run does not exist in this store. Check the run ID and the `--store` value. |
+| `artifact integrity check failed for '<path>'` | A stored file was changed after import. Import the trace again under a new run ID. |
+| `failed to parse ... JSON ... expected value at line 1 column 1` (Windows) | The file starts with a byte-order mark. Save JSON from PowerShell with `Out-File -Encoding utf8NoBOM`. |
+
+## Next
+
+- [Import vendor exports](/SystemCircuit/guides/vendor-imports/)
+- [Compare two releases](/SystemCircuit/guides/compare-releases/)
+- [Simulate a fix](/SystemCircuit/guides/what-if-simulation/)
+- [CLI reference](/SystemCircuit/reference/cli/)
