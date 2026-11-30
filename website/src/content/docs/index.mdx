@@ -143,10 +143,11 @@ labels, and the status page lists each component.
 </ul>
 
 <p class="sc-lede">
-Known limitation: SystemCircuit treats parent/child nesting as containment, not as a dependency.
-Ordering between sibling spans comes from OpenTelemetry span links (optionally typed with a
-`systemcircuit.edge.kind` link attribute), so a trace made only of plain parent/child spans does not
-yet produce a complete critical path.
+Plain OpenTelemetry traces work as they are: SystemCircuit derives dependencies from parent/child
+nesting and timestamps, so a trace made only of parent/child spans gets a complete critical path.
+Sibling ordering inferred from timing is labelled with an `INFERRED_SIBLING_ORDER` warning. Span
+links (optionally typed with a `systemcircuit.edge.kind` link attribute) add explicit edges when
+timing alone cannot show a wait.
 </p>
 
 <LinkCard title="Project status, component by component" href="/SystemCircuit/operate/status/" />

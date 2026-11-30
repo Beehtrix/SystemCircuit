@@ -17,9 +17,24 @@ info:
       against `^[A-Za-z0-9._-]+$` (rejecting `/`, `\`, `..`, NUL bytes, and empty values)
       before any filesystem access.
     - **Integrity verification**: Stored artifacts are verified against SHA-256 digests in
-      `manifest.json` on read.
+      `manifest.json` on read. Graph and manifest reads re-hash the stored bytes and return
+      `409 Conflict` (`INTEGRITY_FAILED`) on any mismatch; `GET /v1/evidence/{run_id}` re-hashes
+      every artifact in the run.
+    - **Tenant isolation**: Every protected route resolves a `TenantContext` from the bearer
+      credential and only reads/writes that tenant's run store.
+    - **Scope enforcement (opt-in)**: When the server runs with `--require-scopes`, `GET`
+      routes require the `runs:read` scope and `POST` routes require `runs:write` (`runs:*`
+      or `*` grant both). A missing scope returns `403` with code `INSUFFICIENT_SCOPE`.
+      Without `--require-scopes`, scopes are not checked.
     - **Zero AI/LLM dependencies**: All responses are deterministic computations backed by
       versioned v1 contracts (`schemas/*.v1.schema.json`).
+
+    ## Error responses
+    Handler and middleware errors use the JSON `ApiErrorBody` envelope (`{"error", "code"}`).
+    Requests rejected by the HTTP framework before a handler runs (malformed JSON, a JSON body
+    that does not match the request schema, a missing `Content-Type: application/json`, or a body
+    larger than the global body limit) receive the framework's plain-text error with status
+    `400`, `422`, `415`, or `413` respectively, not an `ApiErrorBody`.
 
 servers:
   - url: http://127.0.0.1:8090
@@ -76,14 +91,22 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/runs/{run_id}/manifest:
     get:
       operationId: getRunManifest
       tags: [Runs]
       summary: Retrieve the SHA-256 verified manifest for a run
+      description: |
+        Returns the run manifest. `404` (`RUN_NOT_FOUND`) when the run does not exist for the
+        authenticated tenant; `409` (`INTEGRITY_FAILED`) when the stored manifest fails SHA-256
+        verification on read.
       parameters:
         - $ref: '#/components/parameters/RunId'
       responses:
@@ -97,16 +120,28 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '404':
           $ref: '#/components/responses/ApiError'
+        '409':
+          $ref: '#/components/responses/IntegrityFailed'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/runs/{run_id}/graphs/{trace_id}:
     get:
       operationId: getGraphDetail
       tags: [Runs]
       summary: Retrieve a trace's GraphSnapshot, critical-path analysis, and attribution report
+      description: |
+        Reads `graphs/{trace_id}.json` and, when present, the stored
+        `analysis/{trace_id}.path.json` and `analysis/{trace_id}.attribution.json` artifacts
+        (recomputing them deterministically when absent). Artifacts are verified against their
+        manifest SHA-256 digests on read; a mismatch returns `409` (`INTEGRITY_FAILED`).
+        `404` codes: `RUN_NOT_FOUND`, `TRACE_NOT_FOUND`.
       parameters:
         - $ref: '#/components/parameters/RunId'
         - $ref: '#/components/parameters/TraceId'
@@ -121,12 +156,18 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '404':
           $ref: '#/components/responses/ApiError'
+        '409':
+          $ref: '#/components/responses/IntegrityFailed'
         '422':
           $ref: '#/components/responses/ApiError'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/comparisons:
     post:
@@ -154,12 +195,22 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '404':
-          $ref: '#/components/responses/ApiError'
+          description: Baseline or candidate run not found (`RUN_NOT_FOUND`) or has no graph artifacts (`NO_GRAPHS_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorBody'
+        '409':
+          $ref: '#/components/responses/IntegrityFailed'
         '422':
           $ref: '#/components/responses/ApiError'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/simulations:
     post:
@@ -168,8 +219,11 @@ paths:
       summary: Run a fixed-DAG counterfactual simulation on a stored trace
       description: |
         Evaluates conditional node duration overrides on a fixed execution DAG. Results carry
-        `simulated` provenance and explicit modeling assumptions; they are not causal
-        guarantees until validated by a controlled experiment.
+        `SIMULATED` provenance and explicit modeling assumptions; they are not causal
+        guarantees until validated by a controlled experiment. `request.schema_version` must be
+        `1.0.0` (otherwise `400 UNSUPPORTED`); a non-empty `request.run_id` / `request.trace_id`
+        must match the stored snapshot; at least one override is required and every override
+        must target an existing, unique node (`400 VALIDATION_ERROR`).
       requestBody:
         required: true
         content:
@@ -187,14 +241,22 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '404':
-          $ref: '#/components/responses/ApiError'
-        '413':
-          $ref: '#/components/responses/ApiError'
+          description: Run not found (`RUN_NOT_FOUND`) or trace not in run (`TRACE_NOT_FOUND`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorBody'
+        '409':
+          $ref: '#/components/responses/IntegrityFailed'
         '422':
           $ref: '#/components/responses/ApiError'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/imports:
     post:
@@ -207,12 +269,19 @@ paths:
         dispatches through the pluggable `AdapterRegistry` using optional `?format=`, validates
         optional `X-SystemCircuit-Run-Id`, deduplicates repeated requests with the same
         `Idempotency-Key`, spawns an asynchronous ingest/analysis/store task, and returns
-        `202 Accepted`.
+        `202 Accepted`. The body is read as raw bytes regardless of `Content-Type`; format
+        selection is driven by `?format=` (or auto-detection). Ingest failures are reported
+        asynchronously on the job (`GET /v1/jobs/{job_id}`), not on this response.
+        `400` codes: `UNSUPPORTED_FORMAT`, `INVALID_HEADER`, `INVALID_RUN_ID`,
+        `INVALID_IDEMPOTENCY_KEY`.
       parameters:
         - name: format
           in: query
           required: false
-          description: Telemetry adapter format identifier (defaults to `auto`).
+          description: |
+            Telemetry adapter format identifier (defaults to `auto`; `auto` is matched
+            case-insensitively, adapter identifiers exactly). Unknown values return
+            `400 UNSUPPORTED_FORMAT`.
           schema:
             type: string
             default: auto
@@ -226,12 +295,7 @@ paths:
               - kusto
               - splunk
               - chronicle
-        - name: Idempotency-Key
-          in: header
-          required: false
-          description: Optional client-supplied key to deduplicate repeated import submissions.
-          schema:
-            type: string
+        - $ref: '#/components/parameters/IdempotencyKey'
         - name: X-SystemCircuit-Run-Id
           in: header
           required: false
@@ -249,6 +313,10 @@ paths:
             schema:
               type: string
               format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
       responses:
         '202':
           description: Import job accepted (or existing job returned for duplicate Idempotency-Key).
@@ -260,6 +328,8 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '413':
           $ref: '#/components/responses/ApiError'
         '429':
@@ -276,13 +346,21 @@ paths:
         and safe SystemCircuit extension identifiers, extracts telemetry payload bytes from `data`,
         dispatches an asynchronous import job using `systemcircuitformat` (default `auto`), and
         returns `202 Accepted`.
+
+        - SystemCircuit lifecycle notification types (`io.systemcircuit.run.imported`,
+          `io.systemcircuit.comparison.completed`, `io.systemcircuit.simulation.completed`,
+          `io.systemcircuit.import.failed`) are rejected with `400 LIFECYCLE_EVENT_NOT_INGESTIBLE`
+          to prevent feedback loops. Send telemetry as `io.systemcircuit.trace.ingest` (or any
+          non-SystemCircuit type).
+        - The job always runs in the authenticated caller's tenant. A `systemcircuittenantid`
+          extension that differs from the authenticated tenant is rejected with
+          `403 TENANT_MISMATCH`.
+        - `systemcircuitrunid` takes precedence over the `X-SystemCircuit-Run-Id` header.
+        - `400` codes: `VALIDATION_ERROR` (bad envelope/extension/`data`), `SERIALIZATION_ERROR`,
+          `UNSUPPORTED_FORMAT`, `LIFECYCLE_EVENT_NOT_INGESTIBLE`, `INVALID_HEADER`,
+          `INVALID_RUN_ID`, `INVALID_IDEMPOTENCY_KEY`.
       parameters:
-        - name: Idempotency-Key
-          in: header
-          required: false
-          description: Optional client-supplied key to deduplicate repeated event submissions.
-          schema:
-            type: string
+        - $ref: '#/components/parameters/IdempotencyKey'
         - name: X-SystemCircuit-Run-Id
           in: header
           required: false
@@ -310,6 +388,15 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: |
+            `TENANT_MISMATCH` when `systemcircuittenantid` differs from the authenticated tenant,
+            or `INSUFFICIENT_SCOPE` when `--require-scopes` is enabled and the caller lacks
+            `runs:write`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorBody'
         '413':
           $ref: '#/components/responses/ApiError'
         '429':
@@ -330,6 +417,8 @@ paths:
                 $ref: '#/components/schemas/PluginsResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '429':
           $ref: '#/components/responses/RateLimited'
 
@@ -351,10 +440,14 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '404':
           $ref: '#/components/responses/ApiError'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/evidence/{run_id}:
     get:
@@ -363,7 +456,8 @@ paths:
       summary: Verify SHA-256 integrity of a stored run and return its manifest
       description: |
         Re-hashes every artifact listed in `manifest.json` and verifies it matches its recorded
-        SHA-256 digest. Returns `409 Conflict` if any artifact has been tampered with or is missing.
+        SHA-256 digest. Returns `409 Conflict` (`INTEGRITY_FAILED`) if any artifact has been
+        tampered with or is missing.
       parameters:
         - $ref: '#/components/parameters/RunId'
       responses:
@@ -377,12 +471,16 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '404':
           $ref: '#/components/responses/ApiError'
         '409':
-          $ref: '#/components/responses/ApiError'
+          $ref: '#/components/responses/IntegrityFailed'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
   /v1/experiments/plans:
     post:
@@ -408,6 +506,8 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '429':
           $ref: '#/components/responses/RateLimited'
 
@@ -417,9 +517,10 @@ paths:
       tags: [Experiments]
       summary: Strictly authorize and dry-run an ExperimentManifest
       description: |
-        Enforces `manifest.experiment_id == experiment_id` and deny-by-default authorization.
-        Returns `403 Forbidden` for unapproved, expired, production, disallowed-environment,
-        or external-write manifests.
+        Enforces `manifest.experiment_id == experiment_id` (`400 EXPERIMENT_ID_MISMATCH`) and
+        deny-by-default authorization. Returns `403 PERMISSION_DENIED` for unapproved, expired,
+        production, disallowed-environment, or external-write manifests, and
+        `413 LIMIT_EXCEEDED` when the manifest exceeds policy limits.
       parameters:
         - $ref: '#/components/parameters/ExperimentId'
         - $ref: '#/components/parameters/NowUtc'
@@ -441,7 +542,14 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/ApiError'
+          description: |
+            `PERMISSION_DENIED` when the manifest fails deny-by-default authorization, or
+            `INSUFFICIENT_SCOPE` when `--require-scopes` is enabled and the caller lacks
+            `runs:write`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorBody'
         '413':
           $ref: '#/components/responses/ApiError'
         '429':
@@ -492,10 +600,16 @@ paths:
           $ref: '#/components/responses/ApiError'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/InsufficientScope'
         '413':
+          $ref: '#/components/responses/ApiError'
+        '422':
           $ref: '#/components/responses/ApiError'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
 
 components:
   securitySchemes:
@@ -548,6 +662,18 @@ components:
       schema:
         type: string
         pattern: '^[A-Za-z0-9._-]+$'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Optional client-supplied key (scoped per tenant) to deduplicate repeated submissions; a
+        repeat returns the existing job with `202`. Leading/trailing whitespace is trimmed and an
+        empty value is ignored. Values longer than 256 bytes return `400 INVALID_IDEMPOTENCY_KEY`;
+        non-ASCII header bytes return `400 INVALID_HEADER`.
+      schema:
+        type: string
+        maxLength: 256
     NowUtc:
       name: now_utc
       in: query
@@ -572,6 +698,27 @@ components:
           schema:
             type: string
             example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorBody'
+    InsufficientScope:
+      description: |
+        Only when the server runs with `--require-scopes`: the authenticated principal lacks the
+        required scope (`runs:read` for `GET`, `runs:write` for `POST`; `runs:*` or `*` grant
+        both). Code `INSUFFICIENT_SCOPE`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorBody'
+    IntegrityFailed:
+      description: Stored artifact failed SHA-256 verification against `manifest.json` (`INTEGRITY_FAILED`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorBody'
+    InternalError:
+      description: Internal blocking store/analysis task failed to complete (`TASK_JOIN_ERROR`).
       content:
         application/json:
           schema:
@@ -653,69 +800,225 @@ components:
         attribution:
           $ref: '#/components/schemas/AttributionReport'
 
+    EvidenceClass:
+      type: string
+      description: Epistemic classification (serialized SCREAMING_SNAKE_CASE).
+      enum: [OBSERVED, DERIVED, HYPOTHESIS, SIMULATED, EXPERIMENTAL]
+
+    CompletenessStatus:
+      type: string
+      description: Completeness status of the captured execution graph.
+      enum: [complete, partial_missing_spans, sampled, incomplete_unknown_gap]
+
+    ClockQuality:
+      type: string
+      description: Clock synchronization quality of the source snapshot timestamps.
+      enum: [monotonic_local, synchronized_utc, unsynchronized_skew_suspected, unknown]
+
+    GraphWarning:
+      type: object
+      required: [code, message, node_ids]
+      properties:
+        code:
+          type: string
+          description: Stable machine-readable warning code (e.g. `CLOCK_SKEW_DETECTED`).
+        message:
+          type: string
+        node_ids:
+          type: array
+          items:
+            type: string
+
+    NodeTiming:
+      type: object
+      description: Per-node earliest/latest schedule timings, slack, and criticality flags.
+      required:
+        - node_id
+        - canonical_operation_id
+        - service
+        - duration_ns
+        - exclusive_duration_ns
+        - earliest_start_ns
+        - earliest_finish_ns
+        - latest_start_ns
+        - latest_finish_ns
+        - slack_ns
+        - is_critical
+        - is_tie_critical
+      properties:
+        node_id:
+          type: string
+        canonical_operation_id:
+          type: [string, 'null']
+        service:
+          type: string
+        duration_ns:
+          type: integer
+          minimum: 0
+        exclusive_duration_ns:
+          type: integer
+          minimum: 0
+        earliest_start_ns:
+          type: integer
+          minimum: 0
+        earliest_finish_ns:
+          type: integer
+          minimum: 0
+        latest_start_ns:
+          type: integer
+          minimum: 0
+        latest_finish_ns:
+          type: integer
+          minimum: 0
+        slack_ns:
+          type: integer
+          minimum: 0
+        is_critical:
+          type: boolean
+        is_tie_critical:
+          type: boolean
+
     PathResult:
       type: object
       description: Deterministic topological DP critical-path and slack analysis result.
       required:
-        - critical_path_ns
-        - critical_nodes
-        - has_critical_path_tie
+        - trace_id
+        - outcome_node_id
+        - critical_path_duration_ns
+        - observed_wall_duration_ns
+        - unexplained_gap_ns
+        - is_lower_bound_only
+        - has_critical_path_ties
+        - critical_path_node_ids
         - node_timings
+        - completeness
+        - clock_quality
         - warnings
         - evidence
       properties:
-        critical_path_ns:
+        trace_id:
+          type: string
+        outcome_node_id:
+          type: [string, 'null']
+        critical_path_duration_ns:
           type: integer
           minimum: 0
-        critical_nodes:
+        observed_wall_duration_ns:
+          type: integer
+          minimum: 0
+        unexplained_gap_ns:
+          type: integer
+          minimum: 0
+        is_lower_bound_only:
+          type: boolean
+        has_critical_path_ties:
+          type: boolean
+        critical_path_node_ids:
           type: array
           items:
             type: string
-        has_critical_path_tie:
-          type: boolean
         node_timings:
           type: object
+          description: Per-node timing schedule keyed by node ID.
           additionalProperties:
-            type: object
+            $ref: '#/components/schemas/NodeTiming'
+        completeness:
+          $ref: '#/components/schemas/CompletenessStatus'
+        clock_quality:
+          $ref: '#/components/schemas/ClockQuality'
         warnings:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/GraphWarning'
         evidence:
           $ref: './evidence-record.v1.schema.json'
+
+    OperationAttribution:
+      type: object
+      required:
+        - operation_id
+        - node_count
+        - total_inclusive_ns
+        - total_exclusive_ns
+        - critical_path_exclusive_ns
+        - noncritical_exclusive_ns
+        - critical_share_bps
+      properties:
+        operation_id:
+          type: string
+        node_count:
+          type: integer
+          minimum: 0
+        total_inclusive_ns:
+          type: integer
+          minimum: 0
+        total_exclusive_ns:
+          type: integer
+          minimum: 0
+        critical_path_exclusive_ns:
+          type: integer
+          minimum: 0
+        noncritical_exclusive_ns:
+          type: integer
+          minimum: 0
+        critical_share_bps:
+          type: integer
+          minimum: 0
+          maximum: 10000
 
     AttributionReport:
       type: object
       description: Deterministic zero-double-counting operation attribution report.
       required:
+        - trace_id
         - total_exclusive_ns
-        - critical_path_ns
+        - critical_path_duration_ns
         - operations
+        - warnings
         - evidence
       properties:
+        trace_id:
+          type: string
         total_exclusive_ns:
           type: integer
           minimum: 0
-        critical_path_ns:
+        critical_path_duration_ns:
           type: integer
           minimum: 0
         operations:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/OperationAttribution'
+        warnings:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphWarning'
         evidence:
           $ref: './evidence-record.v1.schema.json'
 
     OperationMapping:
       type: object
-      required: [baseline_operation_id, candidate_operation_id, canonical_operation_id]
+      description: |
+        Maps a language-neutral canonical operation ID to the span names (or node IDs) used by the
+        baseline and candidate implementations. Supports one-to-many, renamed, and removed
+        operations.
+      required: [canonical_operation_id, baseline_span_names, candidate_span_names]
       properties:
-        baseline_operation_id:
-          type: string
-        candidate_operation_id:
-          type: string
         canonical_operation_id:
           type: string
+          minLength: 1
+          example: order.inventory
+        baseline_span_names:
+          type: array
+          items:
+            type: string
+        candidate_span_names:
+          type: array
+          items:
+            type: string
+        mapping_notes:
+          type: [string, 'null']
+          description: Optional notes explaining structural or semantic mapping differences.
 
     ComparisonApiRequest:
       type: object
@@ -752,16 +1055,19 @@ components:
           example: 1.0.0
         request_id:
           type: string
+          minLength: 1
         run_id:
           type: string
-          pattern: '^[A-Za-z0-9._-]+$'
+          description: Must match the stored snapshot's run ID when non-empty (empty skips the check).
         trace_id:
           type: string
-          pattern: '^[A-Za-z0-9._-]+$'
+          description: Must match the stored snapshot's trace ID when non-empty (empty skips the check).
         outcome_id:
           type: [string, 'null']
         overrides:
           type: array
+          minItems: 1
+          description: Node IDs must exist in the snapshot and be unique.
           items:
             $ref: '#/components/schemas/NodeDurationOverride'
 
@@ -801,11 +1107,12 @@ components:
         request_id:
           type: string
         provenance:
-          type: string
-          enum: [simulated]
+          description: Always `SIMULATED`.
+          allOf:
+            - $ref: '#/components/schemas/EvidenceClass'
+          enum: [SIMULATED]
         completeness:
-          type: string
-          enum: [complete, incomplete, unknown]
+          $ref: '#/components/schemas/CompletenessStatus'
         baseline_critical_path_ns:
           type: integer
           minimum: 0
@@ -831,7 +1138,7 @@ components:
         warnings:
           type: array
           items:
-            type: object
+            $ref: '#/components/schemas/GraphWarning'
         artifact_hashes:
           type: object
           additionalProperties:
@@ -911,13 +1218,15 @@ components:
           type: string
         status:
           type: string
-          example: authorized_dry_run
+          enum: [authorized_dry_run]
         manifest_hash:
           type: string
           pattern: '^[0-9a-f]{64}$'
         evidence_class:
-          type: string
-          enum: [experimental]
+          description: Always `EXPERIMENTAL`.
+          allOf:
+            - $ref: '#/components/schemas/EvidenceClass'
+          enum: [EXPERIMENTAL]
 
     OtlpTraceResponse:
       type: object
@@ -951,7 +1260,12 @@ components:
           type: [string, 'null']
           format: date-time
         data:
-          description: Telemetry payload as a JSON object/array or raw string.
+          description: Telemetry payload as a JSON object/array or a non-empty raw string.
+          oneOf:
+            - type: object
+            - type: array
+            - type: string
+              minLength: 1
         systemcircuitformat:
           type: [string, 'null']
           description: Optional SystemCircuit telemetry format (defaults to `auto`).
@@ -961,6 +1275,9 @@ components:
         systemcircuittenantid:
           type: [string, 'null']
           pattern: '^[A-Za-z0-9._-]+$'
+          description: |
+            Optional tenant assertion. Must equal the authenticated tenant when present; a
+            different value is rejected with `403 TENANT_MISMATCH`. It never selects the tenant.
 
     CloudEventAcceptedResponse:
       type: object
@@ -986,16 +1303,26 @@ components:
           example: 1.0.0
         telemetry_adapters:
           type: array
+          description: Registered telemetry adapter format identifiers in sorted order.
           items:
             type: string
+          example: [chronicle, datadog, elastic, grafana, kusto, newrelic, otlp, splunk]
         storage_backends:
           type: array
+          description: |
+            Registered storage backend URI schemes. S3-compatible stores (MinIO, R2, etc.) use the
+            `s3://` scheme with an `?endpoint=` query parameter.
           items:
             type: string
+            enum: [file, s3, azblob, gcs]
+          example: [file, s3, azblob, gcs]
         event_brokers:
           type: array
+          description: Registered event broker URI schemes.
           items:
             type: string
+            enum: [memory, kafka, eventhubs, eventgrid, sqs, pubsub, nats]
+          example: [memory, kafka, eventhubs, eventgrid, sqs, pubsub, nats]
 
     ApiErrorBody:
       type: object
@@ -1013,7 +1340,9 @@ components:
             - INVALID_JOB_ID
             - INVALID_EXPERIMENT_ID
             - INVALID_HEADER
+            - INVALID_IDEMPOTENCY_KEY
             - UNSUPPORTED_FORMAT
+            - LIFECYCLE_EVENT_NOT_INGESTIBLE
             - EXPERIMENT_ID_MISMATCH
             - RUN_NOT_FOUND
             - TRACE_NOT_FOUND
@@ -1027,5 +1356,7 @@ components:
             - LIMIT_EXCEEDED
             - SERIALIZATION_ERROR
             - PERMISSION_DENIED
+            - INSUFFICIENT_SCOPE
+            - TENANT_MISMATCH
             - UNAUTHORIZED
             - RATE_LIMITED

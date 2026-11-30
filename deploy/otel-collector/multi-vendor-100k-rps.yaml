@@ -112,13 +112,17 @@ exporters:
   # Active Primary Causal Engine: SystemCircuit (OTLP/HTTP Protobuf + Gzip)
   # ---------------------------------------------------------------------------
   otlphttp/systemcircuit:
-    traces_endpoint: "${env:SYSTEMCIRCUIT_TRACES_ENDPOINT:-http://systemcircuit.systemcircuit.svc.cluster.local:8090/v1/traces}"
+    # Default targets the Helm chart's ClusterIP Service (`service.port: 80`, which forwards to
+    # container port 8090). Adjust the host to your release/namespace (`<fullname>.<namespace>`).
+    traces_endpoint: "${env:SYSTEMCIRCUIT_TRACES_ENDPOINT:-http://systemcircuit.systemcircuit.svc.cluster.local:80/v1/traces}"
     encoding: proto
     compression: gzip
     timeout: 10s
     headers:
-      Authorization: "Bearer ${env:SYSTEMCIRCUIT_API_TOKEN:-}"
-      X-SystemCircuit-Tenant: "${env:SYSTEMCIRCUIT_TENANT_ID:-default}"
+      # The tenant is resolved server-side from the authenticated API key (`--auth bearer`) or
+      # OIDC token claim (`--auth oidc`); no tenant header is read. SYSTEMCIRCUIT_API_KEY holds the
+      # plaintext key whose SHA-256 digest is listed in the server's API keys file (or an OIDC JWT).
+      Authorization: "Bearer ${env:SYSTEMCIRCUIT_API_KEY}"
     retry_on_failure:
       enabled: true
       initial_interval: 1s

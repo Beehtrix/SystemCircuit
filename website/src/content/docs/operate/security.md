@@ -66,7 +66,7 @@ Scopes come from the API key entry or the token's scopes claim. They are enforce
 - Every run, manifest, graph, evidence check, import job, and idempotency key is partitioned by `tenant_id`. A run in another tenant returns `404`.
 - Local layout: tenant `local` is the store root; other tenants live in `<store>/tenants/<tenant_id>/`. Cloud layout: `<prefix>/tenants/<tenant_id>/...`.
 - `local` is reserved for `--auth none`. An API key or token mapping to `local` is rejected.
-- `sc worker` imports into its `--tenant` only and rejects messages whose `systemcircuittenantid` names another tenant.
+- `sc worker` imports into its `--tenant` only and rejects messages whose `systemcircuittenantid` names another tenant. `POST /v1/events/cloudevents` applies the same rule against the authenticated tenant and returns `403 TENANT_MISMATCH`.
 
 ## Resource limits
 
@@ -120,8 +120,8 @@ Every attribute passes through `sanitize_attributes` before it is stored or expo
 
 The helper SDKs reject blocked keys at instrumentation time as well. See [Instrument with SDKs](/SystemCircuit/guides/instrument-with-sdks/).
 
-:::caution
-The original payload is stored unchanged as `traces/input.json` in each run, so it can be re-analyzed and its hash checked. Redaction applies to graphs and analysis outputs, not to that raw copy. Treat the run store as holding raw telemetry and restrict access to it accordingly.
+:::note
+The raw payload is never stored. Each run imported from telemetry, by `sc import` or by the server, keeps `traces/normalized.json`: the normalized trace after redaction, with only allowlisted attributes, plus `input_sha256`, the SHA-256 of the exact bytes that were submitted. You can prove which input a run came from by hashing your copy of the file, without the store holding that file. A run imported from a pre-built `GraphSnapshot` stores only the graph and its analysis. Span and service names, timestamps, and hosts are still kept, so restrict access to the run store.
 :::
 
 ## Integrity
@@ -130,12 +130,12 @@ Each run has a `manifest.json` that maps every artifact path to its SHA-256 dige
 
 | Operation | Verifies digests |
 | --- | --- |
-| `sc graph`, `sc view`, `sc compare`, `sc simulate`, `sc prune` | yes, whole run before reading |
+| `sc graph`, `sc view`, `sc compare`, `sc simulate`, `sc prune` | yes, whole run before reading, and each artifact again as it is read |
 | `sc export` | yes, before copying |
-| `GET /v1/evidence/{run_id}` | yes; `409 INTEGRITY_FAILED` on mismatch |
-| Other HTTP reads (manifest, graph detail, comparisons, simulations) | no |
+| `GET /v1/evidence/{run_id}` | yes, every artifact in the run; `409 INTEGRITY_FAILED` on mismatch |
+| Other HTTP reads (manifest, graph detail, comparisons, simulations) | yes, each manifest-backed artifact they read; `409 INTEGRITY_FAILED` on mismatch |
 
-To get a verified read over HTTP, call `/v1/evidence/{run_id}` first. Runs are immutable: importing to an existing run ID fails with `run already exists`.
+Every read of a manifest-backed artifact re-checks the SHA-256 recorded in the run manifest, so a changed file is never served or analyzed. Runs are immutable: importing to an existing run ID fails with `run already exists`.
 
 ## Experiment guardrails
 
@@ -162,6 +162,6 @@ From `EnvironmentPolicy::default()` in [`crates/experiments/src/runner.rs`](http
 - Turn on `--require-scopes` and give CI keys `runs:write` and dashboards `runs:read`.
 - Set `--rate-limit-rps` and `--rate-limit-burst`.
 - Use workload identity (IRSA, Azure workload identity, GKE workload identity) instead of static cloud keys.
-- Restrict access to the run store; it contains the raw telemetry.
+- Restrict access to the run store. It holds redacted, normalized traces rather than raw payloads, but span names, timings, and allowlisted attributes still describe your system.
 
 See [Secure the server](/SystemCircuit/guides/secure-the-server/) for a walkthrough.

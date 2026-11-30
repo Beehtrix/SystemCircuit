@@ -17,3 +17,13 @@ R1/R2 must run locally from a clean checkout without requiring an external datab
 ## Consequences
 - Zero external infrastructure needed to run R1/R2 CLI, explorer, and CI oracle suites.
 - Full cryptographic traceability from any report claim back to immutable raw inputs.
+
+## Status Update (2026-11-30)
+
+Decision 3 (embedded SQLite metadata index) was **not implemented**; no SQLite dependency exists in the workspace. The decision text above is kept for history. The actual implementation behind the `MetadataIndex` SPI (`crates/store/src/spi.rs`) is:
+
+- **Local filesystem store (default)**: each run directory holds its own canonical `manifest.json` (run metadata plus the SHA-256 digest of every artifact) next to `traces/`, `graphs/`, and `analysis/`; there is no separate index database. Listing runs walks the run directories.
+- **Object storage (opt-in `cloud-aws` / `cloud-azure` / `cloud-gcp` / `cloud-storage` features)**: `ObjectStoreMetadataIndex` (`crates/store/src/cloud.rs`) stores each `RunManifest` as a canonical JSON object at `<prefix>/tenants/<tenant_id>/manifests/<run_id>.json` in the same bucket/container as the artifacts.
+- **Tests**: `InMemoryMetadataIndex`.
+
+Decision 4 is likewise superseded in part: object-storage adapters (S3 / S3-compatible, Azure Blob, GCS) now exist behind opt-in Cargo features; PostgreSQL remains unimplemented.

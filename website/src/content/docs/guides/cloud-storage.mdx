@@ -27,8 +27,8 @@ Only `sc serve` and `sc worker` accept storage URIs. The other commands (`sc imp
 | Provider | URI | Notes |
 | --- | --- | --- |
 | Local directory | `/data/runs` or `file:///data/runs` | Default `.systemcircuit/runs`. |
-| Amazon S3 | `s3://<bucket>[/<prefix>][?region=<region>]` | Region defaults to `us-east-1`. |
-| S3-compatible (MinIO, Ceph RGW, Cloudflare R2, LocalStack) | `s3://<bucket>[/<prefix>]?region=<region>&endpoint=<http(s)://host:port>` | The endpoint must start with `http://` or `https://`. |
+| Amazon S3 | `s3://<bucket>[/<prefix>][?region=<region>]` | `?region=` wins; otherwise `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1`. |
+| S3-compatible (MinIO, Ceph RGW, Cloudflare R2, LocalStack) | `s3://<bucket>[/<prefix>]?region=<region>&endpoint=<http(s)://host:port>` | The endpoint must start with `http://` or `https://`. This is the `s3` backend; there is no separate S3-compatible backend. |
 | Azure Blob Storage | `azblob://<account>/<container>[/<prefix>]` | No query parameters. |
 | Google Cloud Storage | `gcs://<bucket>[/<prefix>]` | No query parameters. |
 
@@ -48,7 +48,7 @@ error: validation error: credential query parameter 'access_key' is forbidden in
 
    | Provider | Variables |
    | --- | --- |
-   | S3 and S3-compatible | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` |
+   | S3 and S3-compatible | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION` or `AWS_DEFAULT_REGION` (used when the URI has no `?region=`) |
    | Azure Blob | `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY` |
    | GCS | `GOOGLE_SERVICE_ACCOUNT` and the other standard `object_store` GCS variables |
 

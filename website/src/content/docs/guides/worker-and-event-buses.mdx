@@ -123,7 +123,7 @@ This example uses NATS JetStream and an S3-compatible bucket.
    }
    ```
 
-   `systemcircuitformat` names the telemetry format of `data`, and `systemcircuitrunid` names the run. The same envelope works with `POST /v1/events/cloudevents` on `sc serve`.
+   `systemcircuitformat` names the telemetry format of `data`, and `systemcircuitrunid` names the run. The same envelope works with `POST /v1/events/cloudevents` on `sc serve`. If you set `systemcircuittenantid`, it must match the worker's `--tenant` or, over HTTP, the authenticated tenant; otherwise the event is rejected (`403 TENANT_MISMATCH` over HTTP).
 
 5. **Check that runs arrive.**
 

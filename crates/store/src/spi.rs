@@ -168,7 +168,16 @@ fn parse_s3_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
     let (path_part, query_part) = split_cloud_path_and_query("s3", rest)?;
     let (bucket, prefix) = parse_bucket_and_prefix("s3", path_part)?;
 
-    let mut region = DEFAULT_AWS_REGION.to_owned();
+    // `?region=` wins; otherwise the standard AWS environment variables; otherwise us-east-1.
+    let mut region = ["AWS_REGION", "AWS_DEFAULT_REGION"]
+        .iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_AWS_REGION.to_owned());
     let mut endpoint = None;
 
     if let Some(query) = query_part {
@@ -758,6 +767,8 @@ impl<A: ArtifactStore, M: MetadataIndex> TenantScopedStore<A, M> {
 
         let key = Self::object_key(tenant_id, run_id, rel_path);
         let bytes = self.artifacts.get_object(&key)?;
+        let manifest = self.read_manifest(tenant_id, run_id)?;
+        crate::verify_artifact_digest(&manifest, run_id, rel_path, &bytes)?;
         serde_json::from_slice(&bytes).map_err(|err| {
             ContractError::Serialization(format!(
                 "failed to parse JSON artifact '{rel_path}' in tenant '{tenant_id}', run '{run_id}': {err}"

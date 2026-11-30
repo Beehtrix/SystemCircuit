@@ -673,6 +673,24 @@ async fn evidence_endpoint_verifies_integrity_and_detects_tampering() {
     assert_eq!(tampered_resp.status(), StatusCode::CONFLICT);
     let err: ApiErrorBody = read_json_body(tampered_resp).await;
     assert_eq!(err.code, "INTEGRITY_FAILED");
+
+    // The graph endpoint re-verifies hashes on read too (not only /v1/evidence).
+    let graph_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/v1/runs/evidence-run-01/graphs/{}",
+                    snapshot.trace_id
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(graph_resp.status(), StatusCode::CONFLICT);
+    let err: ApiErrorBody = read_json_body(graph_resp).await;
+    assert_eq!(err.code, "INTEGRITY_FAILED");
 }
 
 async fn post_json<T: serde::Serialize>(
@@ -1104,7 +1122,7 @@ async fn imports_format_datadog_and_cloudevents_kusto_and_plugins_endpoints() {
     );
     assert_eq!(
         plugins.storage_backends,
-        vec!["file", "s3", "azblob", "gcs", "s3-compatible"]
+        vec!["file", "s3", "azblob", "gcs"]
     );
     assert_eq!(
         plugins.event_brokers,
@@ -1195,8 +1213,18 @@ async fn cloudevents_v1_endpoint_ingests_kusto_and_validates_envelope() {
         data: kusto_json,
         systemcircuitformat: Some("kusto".to_owned()),
         systemcircuitrunid: Some("ce-kusto-run-01".to_owned()),
-        systemcircuittenantid: Some("contoso-prod".to_owned()),
+        systemcircuittenantid: Some("local".to_owned()),
     };
+
+    // An event naming a different tenant than the authenticated one is rejected, not re-homed.
+    let mut foreign = ce.clone();
+    foreign.id = "evt-kusto-foreign".to_owned();
+    foreign.systemcircuittenantid = Some("contoso-prod".to_owned());
+    let foreign_resp = post_json(&app, "/v1/events/cloudevents", &foreign).await;
+    assert_eq!(foreign_resp.status(), StatusCode::FORBIDDEN);
+    let foreign_err: ApiErrorBody = read_json_body(foreign_resp).await;
+    assert_eq!(foreign_err.code, "TENANT_MISMATCH");
+
     let ce_resp = post_json(&app, "/v1/events/cloudevents", &ce).await;
     assert_eq!(ce_resp.status(), StatusCode::ACCEPTED);
     let ce_accepted: CloudEventAcceptedResponse = read_json_body(ce_resp).await;

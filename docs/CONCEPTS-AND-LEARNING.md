@@ -55,12 +55,23 @@ SystemCircuit converts OpenTelemetry parent-child trees into a **directed acycli
 
 | Edge Type | Blocking in Critical Path? | Meaning |
 | :--- | :---: | :--- |
-| `parent_of` | No | Hierarchical containment only; does **not** prove blocking happens-before |
+| `parent_of` | Via derived dependencies | Hierarchical containment; does **not** by itself prove blocking happens-before, but the analysis derives containment-completion and sibling-sequencing dependencies from it (see below) |
 | `follows_from` | Yes | Explicit sequential happens-before dependency |
 | `awaits` | Yes | Explicit blocking join/wait where `target` cannot start until `source` finishes |
 | `message` | Context-dependent | Asynchronous producer-to-consumer delivery |
 | `resource_dependency` | Context-dependent | Contention or external lock/pool dependency |
 | `inferred` | Flagged `HYPOTHESIS` | Heuristic link; explicitly downgraded and never presented as observed fact |
+
+### Dependencies derived from parent/child spans
+
+Plain OpenTelemetry traces carry no explicit blocking edges, so the critical-path analysis derives two kinds of dependency from `parent_of` edges and timestamps (clock tolerance 0 for `monotonic_local`, 1 ms otherwise):
+
+- **Containment completion**: a child that starts and ends inside its parent's interval must finish before the parent can finish (child → parent). A child that outlives its parent is detached (fire-and-forget) and gets no edge.
+- **Sibling sequencing**: under the same parent, a child that starts after a sibling ended is treated as waiting for it (sibling → child), using the minimal edge set. Because this order is inferred from timing, the result carries `INFERRED_SIBLING_ORDER` and confidence is capped at `high`.
+
+A plain parent/child trace therefore gets a complete critical path. For `fixtures/synthetic/otlp/plain_parent_child.otlp.json` (a 100 ms root with `db.query` at 10–80 ms and `cache.get` at 10–30 ms), the critical path is 100 ms: `db.query` (70 ms) plus the root's own exclusive time (30 ms); `cache.get` has 50 ms of slack. When a trace has exactly one root and no outcome is requested, the analysis is scoped to that root (`outcome_node_id` is the root), so work that outlives the request is excluded.
+
+Span links, optionally typed with `systemcircuit.edge.kind`, still add explicit edges. An explicit blocking edge whose target starts before its source finishes (beyond the tolerance) contradicts its timestamps: it is ignored, reported as `CAUSALITY_CONFLICT`, and confidence is capped at `medium`. A critical path therefore never exceeds the observed wall time this way. Declared cycles are still rejected (`cycle detected in execution graph`).
 
 ### Clipped-Interval Exclusive Time (Zero Double-Counting)
 For any node $u$ with interval $[s_u, e_u]$ and contained child spans $\{c_1, \dots, c_k\}$, SystemCircuit computes **exclusive duration** by clipping every child interval to $[s_u, e_u]$, taking the **union** of those clipped intervals, and subtracting the union length from `duration_ns`:

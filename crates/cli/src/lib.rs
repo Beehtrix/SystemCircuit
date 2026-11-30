@@ -24,7 +24,9 @@ use systemcircuit_contracts::{
 };
 use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
-use systemcircuit_ingest::{AdapterRegistry, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
+use systemcircuit_ingest::{
+    AdapterRegistry, IngestPolicy, NormalizedRun, DEFAULT_MAX_PAYLOAD_BYTES,
+};
 use systemcircuit_server::{
     registered_plugins, run_worker, serve as serve_http, validate_server_config, AuthMode,
     OidcConfig, RateLimitConfig, ServerConfig, WorkerConfig, DEFAULT_OIDC_SCOPES_CLAIM,
@@ -180,7 +182,7 @@ pub enum Commands {
         store: PathBuf,
     },
 
-    /// Plan or execute a policy-gated controlled experiment from a manifest JSON file.
+    /// Plan or authorize (dry run) a policy-gated controlled experiment from a manifest JSON file.
     Experiment {
         /// Experiment action (`plan` or `run`).
         #[command(subcommand)]
@@ -271,7 +273,8 @@ pub enum ExperimentCommands {
         now_utc: Option<String>,
     },
 
-    /// Strictly authorize and execute a policy-gated ExperimentManifest (exits nonzero if denied).
+    /// Authorize a policy-gated ExperimentManifest for execution (dry run: checks policy, approval,
+    /// and expiry, then exits; it does not run the experiment). Exits nonzero if denied.
     Run {
         /// Path to the ExperimentManifest JSON file.
         manifest: PathBuf,
@@ -393,6 +396,8 @@ pub struct ExperimentRunOutput {
     pub checked_at_utc: String,
     /// Always `true` when `sc experiment run` succeeds (denied manifests exit nonzero).
     pub authorized: bool,
+    /// Always `"authorized_dry_run"`: the manifest passed the policy gate; nothing was executed.
+    pub status: String,
     /// Epistemic provenance (`EvidenceClass::Experimental`).
     pub evidence_class: EvidenceClass,
 }
@@ -627,7 +632,7 @@ pub fn cmd_import_with_format(
     validate_safe_id(run_id)?;
 
     let raw_bytes = read_bounded_bundle(bundle_path, DEFAULT_MAX_PAYLOAD_BYTES)?;
-    let (mut snapshots, effective_rev, effective_workload) =
+    let (mut snapshots, effective_rev, effective_workload, normalized) =
         parse_and_build_snapshots(&raw_bytes, run_id, format, source_revision, workload_id)?;
 
     if snapshots.is_empty() {
@@ -656,7 +661,12 @@ pub fn cmd_import_with_format(
 
     let store = LocalRunStore::create_or_open(store_dir)?;
     store.init_run(run_id, &effective_rev, &effective_workload)?;
-    store.write_raw_artifact(run_id, "traces/input.json", &raw_bytes)?;
+    // Store the normalized, redacted trace (allowlisted attributes only), never the raw bundle,
+    // so secrets in span attributes do not reach the run store. Its `input_sha256` identifies the
+    // exact input. Pre-built GraphSnapshot imports have no separate trace form to keep.
+    if let Some(ref normalized) = normalized {
+        store.write_json_artifact(run_id, "traces/normalized.json", normalized)?;
+    }
 
     for (snapshot, path_result, attribution) in &analyzed {
         let tid = &snapshot.trace_id;
@@ -947,7 +957,7 @@ fn parse_and_build_snapshots(
     format: &str,
     source_revision: Option<&str>,
     workload_id: Option<&str>,
-) -> Result<(Vec<GraphSnapshot>, String, String), ContractError> {
+) -> Result<(Vec<GraphSnapshot>, String, String, Option<NormalizedRun>), ContractError> {
     let trimmed_format = format.trim();
     if trimmed_format.is_empty() {
         return Err(ContractError::Validation(
@@ -984,7 +994,7 @@ fn parse_and_build_snapshots(
 
                     let effective_rev = snapshot.source_revision.clone();
                     let effective_workload = snapshot.workload_id.clone();
-                    return Ok((vec![snapshot], effective_rev, effective_workload));
+                    return Ok((vec![snapshot], effective_rev, effective_workload, None));
                 }
             }
         }
@@ -1003,7 +1013,12 @@ fn parse_and_build_snapshots(
     let graph_policy = GraphPolicy::from_run(&normalized);
     let built = build_run_graphs(&normalized, &graph_policy)?;
     let snapshots = built.into_iter().map(|g| g.snapshot).collect();
-    Ok((snapshots, effective_rev, effective_workload))
+    Ok((
+        snapshots,
+        effective_rev,
+        effective_workload,
+        Some(normalized),
+    ))
 }
 
 fn validate_prebuilt_snapshot(snapshot: &GraphSnapshot) -> Result<(), ContractError> {
@@ -1101,7 +1116,8 @@ pub fn cmd_experiment_plan(
     })
 }
 
-/// Strictly authorizes an [`ExperimentManifest`] JSON file before execution.
+/// Strictly authorizes an [`ExperimentManifest`] JSON file before execution (dry run: nothing is
+/// executed; the output's `status` is `"authorized_dry_run"`).
 ///
 /// Fails closed with [`ContractError::PermissionDenied`] (causing a nonzero exit code) on
 /// unapproved, expired, production, disallowed-environment, or external-write manifests.
@@ -1125,6 +1141,7 @@ pub fn cmd_experiment_run(
         environment: manifest.environment,
         checked_at_utc,
         authorized: true,
+        status: "authorized_dry_run".to_owned(),
         evidence_class: EvidenceClass::Experimental,
     })
 }

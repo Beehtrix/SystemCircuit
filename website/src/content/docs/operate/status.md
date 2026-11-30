@@ -23,10 +23,10 @@ Sources: [`STATUS.md`](https://github.com/Manish0Jha/SystemCircuit/blob/main/STA
 | OTLP ingest: JSON, Protobuf, gzip (`systemcircuit-ingest`) | Tested locally | Includes limit, redaction, and malformed-input fixtures; fuzz targets in `fuzz/`. |
 | Vendor importers: Datadog, Elastic, Grafana Tempo, New Relic, Kusto, Splunk, Chronicle | Tested locally | Against synthetic fixtures in `fixtures/synthetic/vendors/`. |
 | Graph construction (`systemcircuit-graph`) | Tested locally | Property tests over 64 seeds; skew, gap, and cycle detection. |
-| Critical path, slack, attribution (`systemcircuit-analysis`) | Tested locally | |
+| Critical path, slack, attribution (`systemcircuit-analysis`) | Tested locally | Plain parent/child traces get a complete path from timestamp-derived containment and sibling dependencies; contradictory explicit edges are ignored with `CAUSALITY_CONFLICT`. |
 | Run comparison and operation mapping | Tested locally | 1:1, 1:N, N:1, removed, and unmatched operations. |
 | Fixed-graph simulation and pruning (`systemcircuit-simulation`) | Tested locally | Includes an 80-trial monotonicity test. |
-| Local run store with SHA-256 manifests (`systemcircuit-store`) | Tested locally | Tamper detection on CLI reads and `/v1/evidence`. |
+| Local run store with SHA-256 manifests (`systemcircuit-store`) | Tested locally | Every manifest-backed read re-checks its digest, on the CLI and over HTTP (`409 INTEGRITY_FAILED`). Stores the normalized, redacted trace, not the raw input. |
 | Experiment policy and runner (`systemcircuit-experiments`) | Tested locally | Deny-by-default policy, parity gate, bootstrap intervals. Demonstrated on a synthetic C# and Rust service only. |
 | `sc` CLI and `sc view` HTML explorer | Tested locally | |
 
@@ -94,7 +94,6 @@ Sources: [`STATUS.md`](https://github.com/Manish0Jha/SystemCircuit/blob/main/STA
 
 - **No real cloud testing.** Cloud storage and event buses are tested only against emulators.
 - **Offline commands are local only.** `sc import`, `sc graph`, `sc compare`, `sc simulate`, `sc prune`, `sc export`, and `sc view` accept a local directory, not a cloud storage URI. Only `sc serve` and `sc worker` take storage URIs.
-- **HTTP reads are not re-verified.** Only `GET /v1/evidence/{run_id}` re-hashes artifacts; other HTTP reads trust the stored files. The CLI verifies before reading.
 - **Kafka and Event Hubs workers do not coordinate.** Offsets are stored by SystemCircuit per group, with no rebalancing. Run one worker per group.
 - **Rate limits are per process.** With several server replicas, each enforces its own bucket.
 - **Lifecycle events are best effort.** The server queue holds 1,024 events; overflow and broker errors are logged and dropped, not retried.
@@ -102,7 +101,8 @@ Sources: [`STATUS.md`](https://github.com/Manish0Jha/SystemCircuit/blob/main/STA
 - **No OTLP gRPC.** `sc serve` accepts OTLP over HTTP only.
 - **No TLS in the server.** Terminate TLS in front of `sc serve`.
 - **`openapi.v1.yaml` lags the code** in several schemas and error codes. See the list at the end of the [HTTP API reference](/SystemCircuit/reference/http-api/).
-- **Experiments are authorization only from the CLI and API.** `sc experiment run` does not execute workloads.
+- **Experiments are authorization only from the CLI and API.** `sc experiment run` is a dry run that reports `"status": "authorized_dry_run"`; it does not execute workloads.
+- **Sibling order in plain traces is inferred.** Without span links, the order of sibling spans comes from their timestamps (`INFERRED_SIBLING_ORDER`, confidence at most `high`). Waits between spans in different subtrees still need span links.
 - **Contracts may change.** v1 JSON contracts and plugin traits are not frozen until `v1.0.0`.
 
 ## Supply chain

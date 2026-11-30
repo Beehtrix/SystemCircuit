@@ -252,23 +252,6 @@ impl ServerRunStore {
         }
     }
 
-    fn write_raw_artifact(
-        &self,
-        tenant_id: &str,
-        run_id: &str,
-        rel_path: &str,
-        bytes: &[u8],
-    ) -> Result<ArtifactHash, ContractError> {
-        match self {
-            Self::Local(base) => {
-                let store = tenant_store(base, tenant_id)?;
-                store.write_raw_artifact(run_id, rel_path, bytes)
-            }
-            #[cfg(feature = "cloud-object-store")]
-            Self::Cloud(store) => store.write_raw_artifact(tenant_id, run_id, rel_path, bytes),
-        }
-    }
-
     fn write_json_artifact<T: Serialize>(
         &self,
         tenant_id: &str,
@@ -1035,6 +1018,11 @@ impl ApiError {
                 code: "SERIALIZATION_ERROR",
                 message: msg,
             },
+            ContractError::Integrity(msg) => Self {
+                status: StatusCode::CONFLICT,
+                code: "INTEGRITY_FAILED",
+                message: msg,
+            },
             ContractError::PermissionDenied(msg) => Self {
                 status: StatusCode::FORBIDDEN,
                 code: "PERMISSION_DENIED",
@@ -1743,6 +1731,20 @@ async fn handle_post_cloudevents(
     Json(event): Json<CloudEventV1>,
 ) -> Result<(StatusCode, Json<CloudEventAcceptedResponse>), ApiError> {
     event.validate().map_err(ApiError::from_contract)?;
+    // Data is always stored in the authenticated tenant; an event that names a different tenant
+    // is rejected rather than silently re-homed (the ingest worker applies the same rule).
+    if let Some(ref named) = event.systemcircuittenantid {
+        if named != &tenant.tenant_id {
+            return Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "TENANT_MISMATCH",
+                message: format!(
+                    "event names tenant '{named}' but the caller is authenticated as tenant '{}'",
+                    tenant.tenant_id
+                ),
+            });
+        }
+    }
     if is_lifecycle_event_type(&event.event_type) {
         // Ingesting SystemCircuit's own lifecycle notifications would create a feedback loop
         // (e.g. an Event Grid subscription routing `run.imported` back to this endpoint).
@@ -2231,7 +2233,7 @@ fn ingest_and_store(
     run_id.clone_into(&mut policy.run_id);
 
     let normalized = normalize_auto(raw_bytes, content_type, &policy)?;
-    persist_normalized_run(store, tenant_id, &normalized, raw_bytes, run_id)
+    persist_normalized_run(store, tenant_id, &normalized, run_id)
 }
 
 fn ingest_and_store_with_format(
@@ -2249,7 +2251,7 @@ fn ingest_and_store_with_format(
 
     let registry = AdapterRegistry::default_builtin();
     let normalized = registry.normalize_with_format(format, raw_bytes, &policy)?;
-    persist_normalized_run(store, tenant_id, &normalized, raw_bytes, run_id)
+    persist_normalized_run(store, tenant_id, &normalized, run_id)
 }
 
 #[cfg_attr(
@@ -2319,7 +2321,7 @@ pub(crate) fn worker_ingest(
         Err(err) => return WorkerIngestOutcome::Transient(err),
     }
 
-    match write_analyzed_run(store, tenant_id, &normalized, &analyzed, raw_bytes, run_id) {
+    match write_analyzed_run(store, tenant_id, &normalized, &analyzed, run_id) {
         Ok(trace_ids) => WorkerIngestOutcome::Imported(trace_ids),
         Err(err) => {
             // A concurrent worker may have imported the same message between our existence
@@ -2343,11 +2345,10 @@ fn persist_normalized_run(
     store: &ServerRunStore,
     tenant_id: &str,
     normalized: &systemcircuit_ingest::NormalizedRun,
-    raw_bytes: &[u8],
     run_id: &str,
 ) -> Result<Vec<String>, ContractError> {
     let analyzed = analyze_normalized_run(normalized)?;
-    write_analyzed_run(store, tenant_id, normalized, &analyzed, raw_bytes, run_id)
+    write_analyzed_run(store, tenant_id, normalized, &analyzed, run_id)
 }
 
 type AnalyzedTrace = (GraphSnapshot, PathResult, AttributionReport);
@@ -2385,7 +2386,6 @@ fn write_analyzed_run(
     tenant_id: &str,
     normalized: &systemcircuit_ingest::NormalizedRun,
     analyzed: &[AnalyzedTrace],
-    raw_bytes: &[u8],
     run_id: &str,
 ) -> Result<Vec<String>, ContractError> {
     let trace_ids: Vec<String> = analyzed
@@ -2399,7 +2399,10 @@ fn write_analyzed_run(
         &normalized.source_revision,
         &normalized.workload_id,
     )?;
-    store.write_raw_artifact(tenant_id, run_id, "traces/input.otlp", raw_bytes)?;
+    // Store the normalized, redacted trace (allowlisted attributes only) rather than the raw
+    // upload, so secrets in span attributes never reach the run store. `input_sha256` inside it
+    // still identifies the exact bytes that were submitted.
+    store.write_json_artifact(tenant_id, run_id, "traces/normalized.json", normalized)?;
 
     for (snapshot, path_result, attribution) in analyzed {
         let tid = &snapshot.trace_id;

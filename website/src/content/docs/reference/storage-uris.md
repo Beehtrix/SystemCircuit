@@ -46,13 +46,13 @@ s3://<bucket>[/<prefix>][?region=<region>][&endpoint=<http(s)-url>]
 
 | Parameter | Default | Rules |
 | --- | --- | --- |
-| `region` | `us-east-1` | Safe identifier. |
+| `region` | `AWS_REGION`, then `AWS_DEFAULT_REGION`, then `us-east-1` | Safe identifier. Wins over the environment variables. |
 | `endpoint` | none (AWS) | Must start with `http://` or `https://`. Setting it switches to path-style requests; `http://` endpoints are allowed. Use it for MinIO, Ceph RGW, Cloudflare R2, or LocalStack. |
 
 Any other parameter fails with `unsupported query parameter '<name>' in s3:// URI`. A parameter without `=` or with an empty value is rejected.
 
 :::caution[Region comes from the URI]
-For `s3://` URIs the region is always taken from `?region=`, or `us-east-1` when absent. `AWS_REGION` and `AWS_DEFAULT_REGION` do not change it. Add `?region=` for buckets outside `us-east-1`.
+For `s3://` URIs the region is resolved in this order: `?region=` in the URI wins; otherwise `AWS_REGION`, then `AWS_DEFAULT_REGION`; otherwise `us-east-1`.
 :::
 
 Examples:
@@ -151,5 +151,5 @@ gcs://bucket/a/../b
 ```
 
 :::note
-`sc plugins` and `GET /v1/plugins` list `s3-compatible` as a storage backend. It is not a URI scheme: S3-compatible stores are addressed as `s3://<bucket>?endpoint=<url>`.
+`sc plugins` and `GET /v1/plugins` list the storage backends `file`, `s3`, `azblob`, and `gcs`. There is no separate S3-compatible backend: S3-compatible stores are addressed as `s3://<bucket>?endpoint=<url>`.
 :::

@@ -22,24 +22,31 @@ SystemCircuit converts each trace into a `GraphSnapshot`: a directed acyclic gra
 
 | Edge type | Blocks the critical path | Meaning |
 | :--- | :---: | :--- |
-| `parent_of` | No | Containment only. Does not prove that anything waited. |
+| `parent_of` | Through derived dependencies | Containment. By itself it does not prove that anything waited; the analysis derives blocking dependencies from it and from timestamps (see below). |
 | `follows_from` | Yes | The target started after the source finished. |
 | `awaits` | Yes | The target could not continue until the source finished (a join). |
 | `resource_dependency` | Yes | The target depended on a resource the source held. |
 | `message` | No | Asynchronous, fire-and-forget delivery. |
 | `inferred` | No | A heuristic link, labelled as a hypothesis rather than an observation. |
 
-Only `follows_from`, `awaits`, and `resource_dependency` edges are used to compute the critical path. Containment and fire-and-forget messages are never treated as waiting.
+The critical path uses the explicit blocking edges (`follows_from`, `awaits`, and `resource_dependency`) plus two kinds of dependency that the analysis derives from `parent_of` edges and timestamps. Fire-and-forget messages and `inferred` edges are never treated as waiting.
 
 ### Where blocking edges come from
 
-From OTLP and vendor exports, parent and child spans become `parent_of` edges. Blocking edges come from **span links**: a link on span X that points to span Y creates an edge from Y to X. The link's `systemcircuit.edge.kind` attribute sets the edge type (`awaits`, `message`, or `resource_dependency`); without it, the edge is `follows_from`. You can also import a pre-built `GraphSnapshot` JSON file that lists edges directly, as the worked example does.
+From OTLP and vendor exports, parent and child spans become `parent_of` edges. When the critical path is computed, two dependencies are derived from them:
 
-:::caution
-A plain span tree with no links has no blocking edges. In that case the critical path is the single node with the most exclusive time, and the rest of the wall-clock time is reported as an unexplained gap. Add span links (for example with the [helper SDKs](/SystemCircuit/guides/instrument-with-sdks/)) when you need ordering between sibling spans.
-:::
+- **Containment completion.** A child span that starts and ends inside its parent's interval must finish before the parent can finish, so the child blocks the parent. A child that outlives its parent is treated as detached (fire-and-forget) and gets no dependency.
+- **Sibling sequencing.** Under the same parent, a child that starts after a sibling has ended is treated as waiting for that sibling. Only the minimal set of such dependencies is added. Because this ordering is inferred from timing rather than recorded, the result carries an `INFERRED_SIBLING_ORDER` warning and its confidence is capped at `high`.
 
-The graph is validated on import. A cycle in a trace graph is rejected with `cycle detected in execution graph` and a nonzero exit code.
+Timestamps are compared with a clock tolerance of 0 for `monotonic_local` clocks and 1 ms otherwise. These derived dependencies are not stored as edges in the `GraphSnapshot`; they exist only inside the analysis.
+
+As a result, a plain OpenTelemetry trace with only parent/child spans gets a complete critical path. For example, a 100 ms `GET /checkout` root span with `db.query` (10 to 80 ms) and `cache.get` (10 to 30 ms) has a 100 ms critical path: `db.query` (70 ms) plus the root's own exclusive time (30 ms). `cache.get` has 50 ms of slack. This is the fixture [`plain_parent_child.otlp.json`](https://github.com/Manish0Jha/SystemCircuit/blob/main/fixtures/synthetic/otlp/plain_parent_child.otlp.json).
+
+**Span links** add explicit edges on top of that: a link on span X that points to span Y creates an edge from Y to X. The link's `systemcircuit.edge.kind` attribute sets the edge type (`awaits`, `message`, or `resource_dependency`); without it, the edge is `follows_from`. Use links (for example with the [helper SDKs](/SystemCircuit/guides/instrument-with-sdks/)) to record waits that timing alone cannot show, such as a dependency between spans in different subtrees, or a `message` that marks work as fire-and-forget. You can also import a pre-built `GraphSnapshot` JSON file that lists edges directly, as the worked example does.
+
+An explicit blocking edge whose target starts before its source finishes (beyond the clock tolerance) contradicts its own timestamps. The analysis ignores that edge, raises a `CAUSALITY_CONFLICT` warning that names both nodes, and caps confidence at `medium`. This keeps the critical path from exceeding the observed wall time.
+
+The graph is validated on import. A cycle declared in a trace graph is rejected with `cycle detected in execution graph` and a nonzero exit code.
 
 ## Inclusive and exclusive time
 
@@ -104,6 +111,8 @@ Real traces have gaps, skew, and missing spans. SystemCircuit does not hide thes
 | `SAMPLED_TRACE_BIAS` | The trace records a sampling policy, so population estimates are biased. |
 | `DUPLICATE_SPAN_ID` | Two spans share a span ID. |
 | `MULTIPLE_ROOTS` | A trace has more than one root span. |
+| `INFERRED_SIBLING_ORDER` | The critical path relies on sibling ordering inferred from timestamps. Confidence is capped at `high`. |
+| `CAUSALITY_CONFLICT` | An explicit blocking edge was ignored because its target started before its source finished. Confidence is capped at `medium`. |
 
 For example, the `unknown_gap` fixture has a 10 ms span, then 50 ms of nothing, then a 20 ms span. Import warns `UNKNOWN_TIME_GAP`, marks the graph `incomplete_unknown_gap`, and the critical-path result sets `is_lower_bound_only: true`.
 
@@ -128,8 +137,8 @@ Derived results also include an evidence record with the algorithm version, a co
 ## Determinism and content addressing
 
 - Analysis is deterministic. The same graph always produces the same critical path, attribution, comparison, and simulation. JSON keys are sorted, and randomized steps (such as experiment scheduling and bootstrap resampling) use a recorded seed. Only metadata such as a manifest's creation time varies between runs.
-- Each stored artifact is hashed with SHA-256. The hashes are recorded in the run's `manifest.json`, and `sc export` verifies them before copying a run.
-- Sensitive attributes (credentials, cookies, user IDs, request bodies) are stripped from the graph at import, and only an allowlist of attribute keys is kept. `sc import` also stores a byte-for-byte copy of the input file in the run, which is not redacted.
+- Each stored artifact is hashed with SHA-256. The hashes are recorded in the run's `manifest.json`, and every read of a stored artifact (by the CLI or the HTTP API) re-checks its hash. `sc export` verifies all of them before copying a run.
+- Sensitive attributes (credentials, cookies, user IDs, request bodies) are stripped at import, and only an allowlist of attribute keys is kept. The raw input file is not stored: the run keeps `traces/normalized.json`, the normalized and redacted trace, which records the SHA-256 of the exact submitted bytes as `input_sha256`.
 
 ## Next steps
 

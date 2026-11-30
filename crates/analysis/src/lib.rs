@@ -23,4 +23,7 @@ pub use crate::compare::{
     WARNING_OUTCOME_STRATIFICATION_ERRORS, WARNING_UNMATCHED_BASELINE_OPERATION,
     WARNING_UNMATCHED_CANDIDATE_OPERATION,
 };
-pub use crate::critical_path::{critical_path, is_blocking_edge, NodeTiming, PathResult};
+pub use crate::critical_path::{
+    critical_path, critical_path_with_weight_overrides, is_blocking_edge, NodeTiming, PathResult,
+    WARNING_CAUSALITY_CONFLICT, WARNING_INFERRED_SIBLING_ORDER,
+};

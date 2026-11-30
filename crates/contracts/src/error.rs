@@ -23,4 +23,7 @@ pub enum ContractError {
     /// Action denied by security or governance policy.
     #[error("permission denied: {0}")]
     PermissionDenied(String),
+    /// A stored artifact no longer matches the SHA-256 digest recorded in its run manifest.
+    #[error("integrity check failed: {0}")]
+    Integrity(String),
 }

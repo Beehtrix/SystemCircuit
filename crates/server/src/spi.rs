@@ -32,7 +32,8 @@ pub const CLOUDEVENTS_SPEC_VERSION_1_0: &str = "1.0";
 const DEFAULT_AWS_REGION: &str = "us-east-1";
 
 /// Registered storage backend schemes surfaced by plugin discovery (`GET /v1/plugins`, `sc plugins`).
-pub const REGISTERED_STORAGE_BACKENDS: &[&str] = &["file", "s3", "azblob", "gcs", "s3-compatible"];
+/// Storage URI schemes accepted by `--store` (S3-compatible stores use `s3://...?endpoint=`).
+pub const REGISTERED_STORAGE_BACKENDS: &[&str] = &["file", "s3", "azblob", "gcs"];
 
 /// Registered event broker schemes surfaced by plugin discovery (`GET /v1/plugins`, `sc plugins`).
 pub const REGISTERED_EVENT_BROKERS: &[&str] = &[

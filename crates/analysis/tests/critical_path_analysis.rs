@@ -160,11 +160,19 @@ fn topology_fixtures_sequential_nested_fanout_async_retries() {
     }
     assert_attribution_invariants(&seq, None);
 
-    // 2. Nested: ParentOf is containment only (not blocking), exclusive durations 30ms + 70ms = 100ms (never 170ms).
+    // 2. Nested: a contained child must finish before its parent can finish, so the critical
+    // path is child exclusive (70ms) + parent exclusive (30ms) = the parent's 100ms wall time.
+    // Exclusive weights mean it is never 170ms (inclusive parent + inclusive child).
     let nested = load_synthetic_snapshot("nested.json");
     let nested_res = critical_path(&nested, None).expect("nested");
-    assert_eq!(nested_res.critical_path_duration_ns, 70_000_000);
+    assert_eq!(nested_res.critical_path_duration_ns, 100_000_000);
     assert_eq!(nested_res.observed_wall_duration_ns, 100_000_000);
+    assert_eq!(nested_res.unexplained_gap_ns, 0);
+    assert_eq!(
+        nested_res.critical_path_node_ids,
+        vec!["child_op".to_owned(), "parent_op".to_owned()]
+    );
+    assert_eq!(nested_res.outcome_node_id.as_deref(), Some("parent_op"));
     assert!(!nested_res.is_lower_bound_only);
     let nested_attr = attribute_trace(&nested, &nested_res).expect("nested attribution");
     assert_eq!(nested_attr.total_exclusive_ns, 100_000_000);

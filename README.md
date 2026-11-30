@@ -18,7 +18,7 @@
 - **Causal Execution Graphs**: Ingests OpenTelemetry (OTLP/HTTP Protobuf + Gzip, OTLP/JSON) traces into validated, cycle-free `GraphSnapshot` DAGs with explicit clock-skew, missing-parent, and unexplained-gap detection.
 - **Critical Path & Slack Attribution**: Computes exact topological critical paths, per-node slack, and zero-double-counting operation attribution in integer nanoseconds.
 - **Cross-Version & Cross-Language Diffs**: Aligns operations across releases or language migrations (e.g., C# ASP.NET Core → Rust Axum) with explicit warnings for unmatched operations, workload mismatches, and error-rate regressions.
-- **Counterfactual Simulation**: Runs fixed-DAG what-if latency simulations (`provenance: "simulated"`) that surface modeling assumptions and critical-path switches (`path_switched`).
+- **Counterfactual Simulation**: Runs fixed-DAG what-if latency simulations (`provenance: "SIMULATED"`) that surface modeling assumptions and critical-path switches (`path_switched`).
 - **Parity-Gated A/B Experiments**: Enforces deny-by-default environment allowlists, mandatory behavioral parity gates, randomized interleaved repeats, and deterministic bootstrap intervals before recommending any optimization.
 - **Zero AI/LLM Dependencies**: 100% deterministic math and graph algorithms — auditable, offline-capable, and reproducible from versioned, SHA-256 content-addressed artifacts.
 

@@ -14,7 +14,7 @@ sc simulate --run <run> --node <node-id> --duration-ms <ms>
 ```
 
 1. Copy the trace's graph.
-2. Set the chosen node's duration to the value you gave. The topology and every edge stay exactly as recorded.
+2. Set the chosen node's duration to the value you gave. The topology and every edge stay exactly as recorded. Dependencies derived from parent/child spans and timestamps are taken from the observed trace too, so a shorter or longer duration never adds or removes a dependency.
 3. Compute the critical path on the original graph and on the modified copy.
 4. Report both lengths, the predicted savings, and whether the critical path moved.
 
@@ -91,7 +91,7 @@ Treat a simulation as a way to choose what to try next, not as proof of a speedu
 ## Limits of the CLI
 
 - `sc simulate` changes one node per call. The underlying library accepts several overrides in one request, but the CLI does not expose that.
-- The CLI analyzes the whole trace. If the trace has fire-and-forget work that forms a longer chain than the request itself, see [Fire-and-forget work](/SystemCircuit/learn/critical-path/#fire-and-forget-work).
+- The CLI uses the same scope as `sc graph`: a trace with a single root span is analyzed up to that root's completion, and in other traces fire-and-forget work can form the longest chain. See [Fire-and-forget work](/SystemCircuit/learn/critical-path/#fire-and-forget-work).
 - Simulation results are computed on one trace, not on a distribution. Run it on several representative traces before drawing conclusions.
 
 ## Embedding a simulation in the HTML explorer

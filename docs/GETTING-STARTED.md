@@ -3,7 +3,7 @@
 Go from a fresh clone of SystemCircuit to inspecting critical paths, diffing C# vs. Rust migrations, running counterfactual what-if simulations, launching both local visual explorers, and importing vendor telemetry exports — **100% locally and offline**, with zero cloud accounts and zero AI dependencies.
 
 > **Prerequisites**
-> - Rust `1.80+` (`cargo --version`)
+> - Rust `1.89+` (`cargo --version`); building with the `sqs` feature (included in the Docker image's `event-buses` set) requires Rust `1.94+`
 > - Optional for Step 6B (live React explorer): Node.js `20+` (`npm --version`)
 
 ---
@@ -74,7 +74,7 @@ $SC import ./fixtures/migration/traces/rust-order-gold.otlp.json \
   --workload-id synthetic-order-v1
 ```
 
-Each import strips sensitive PII keys, builds a validated cycle-free `GraphSnapshot` DAG, records SHA-256 digests in `manifest.json`, and surfaces any non-fatal warnings in the JSON output.
+Each import redacts sensitive attribute keys in the stored artifacts, builds a validated cycle-free `GraphSnapshot` DAG, records SHA-256 digests in `manifest.json`, and surfaces any non-fatal warnings in the JSON output.
 
 ---
 
@@ -93,9 +93,9 @@ $SC graph --run worked-example
 ```
 
 What to look for in the JSON output:
-- `critical_path.total_duration_ns`: `100000000` (`100 ms`)
-- `critical_path.critical_nodes`: `["root_setup", "branch_a", "root_join_final"]`
-- `critical_path.node_slack_ns`:
+- `critical_path.critical_path_duration_ns`: `100000000` (`100 ms`)
+- `critical_path.critical_path_node_ids`: `["root_setup", "branch_a", "root_join_final"]`
+- `critical_path.node_timings.<node_id>.slack_ns` (each entry also carries `earliest_start_ns`, `latest_start_ns`, `is_critical`, …):
   - `root_setup`: `0` (on critical path)
   - `branch_a`: `0` (on critical path — `70 ms`)
   - `branch_b`: `30000000` (`30 ms` of slack — runs in parallel with `branch_a` for `40 ms`)
@@ -122,11 +122,14 @@ $SC compare \
   --baseline order-csharp-baseline `
   --candidate order-rust-candidate `
   --mapping ./fixtures/migration/operation-mapping.v1.json `
-  | Out-File -Encoding utf8 comparison.json
+  | Set-Content -Encoding utf8NoBOM comparison.json
 ```
 
+> PowerShell 7+ is required for `-Encoding utf8NoBOM`. Windows PowerShell 5.1's `Out-File -Encoding utf8` writes a UTF-8 BOM, which `sc` rejects when the file is read back (e.g. by `sc view`). On 5.1 use `[IO.File]::WriteAllText("$PWD\comparison.json", ((& $SC compare ...) -join "`n"), [Text.UTF8Encoding]::new($false))`.
+
 `comparison.json` contains:
-- Aligned `p50`, `p95`, `p99`, and `mean` latency distributions per canonical operation ID (`order.create`, `order.validate`, `order.inventory`, `order.payment`, `order.persist`) in integer nanoseconds.
+- `operation_comparisons`: one entry per canonical operation ID (`order.create`, `order.inventory`, `order.payment`, `order.persist`, `order.validate`) with `baseline_exclusive_ns` / `candidate_exclusive_ns` distributions (`p50_ns`, `p95_ns`, `p99_ns`, `min_ns`, `max_ns`, `sample_count`), `delta_p50_ns`, `delta_p95_ns`, `status`, and `confidence`, all in integer nanoseconds.
+- Whole-request distributions (`all_outcomes_baseline`, `all_outcomes_candidate`, `matched_success_baseline`, `matched_success_candidate`).
 - Explicit warnings for any unmatched operations, workload mismatches, clock skew, or candidate error-rate increases (never silently dropped).
 
 ---
@@ -147,7 +150,7 @@ $SC simulate --run worked-example --node branch_b --duration-ms 10
 & $SC simulate --run worked-example --node branch_b --duration-ms 10
 ```
 
-Result: `baseline_total_ns = 100000000`, `simulated_total_ns = 100000000`, `delta_ns = 0`, `path_switched = false`. Because `branch_b` had `30 ms` of slack, making it 4x faster saves **zero** end-to-end latency.
+Result: `baseline_critical_path_ns = 100000000`, `simulated_critical_path_ns = 100000000`, `predicted_savings_ns = 0`, `path_switched = false`. Because `branch_b` had `30 ms` of slack, making it 4x faster saves **zero** end-to-end latency.
 
 ### 5B. Speed up `branch_a` (`70 ms` → `30 ms`) — Drops to `70 ms` & Switches Bottleneck!
 
@@ -159,15 +162,15 @@ cat simulation.json
 
 **PowerShell**
 ```powershell
-& $SC simulate --run worked-example --node branch_a --duration-ms 30 | Out-File -Encoding utf8 simulation.json
+& $SC simulate --run worked-example --node branch_a --duration-ms 30 | Set-Content -Encoding utf8NoBOM simulation.json
 Get-Content simulation.json
 ```
 
 Result:
-- `baseline_total_ns`: `100000000` (`100 ms`)
-- `simulated_total_ns`: `70000000` (`70 ms` — **not** `60 ms`, because `branch_b` at `40 ms` is now the bottleneck!)
-- `delta_ns`: `-30000000` (`-30 ms`)
-- `path_switched`: `true` (critical path shifts from `branch_a` to `branch_b`)
+- `baseline_critical_path_ns`: `100000000` (`100 ms`)
+- `simulated_critical_path_ns`: `70000000` (`70 ms` — **not** `60 ms`, because `branch_b` at `40 ms` is now the bottleneck!)
+- `predicted_savings_ns`: `30000000` (`30 ms` saved)
+- `path_switched`: `true` (`simulated_critical_nodes` shifts from `branch_a` to `branch_b`, with a `SIMULATION_PATH_SWITCHED` warning)
 - `provenance`: `"SIMULATED"` with explicit fixed-DAG modeling assumptions (topology, load, and contention held constant).
 
 ---
@@ -266,7 +269,7 @@ $SC graph --run vendor-datadog-demo
 & $SC graph --run vendor-datadog-demo
 ```
 
-All 7 supported `--format` values (`auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`, `splunk`, `chronicle`) normalize into the exact same validated `GraphSnapshot` v1 model.
+All 9 `--format` values (`auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`, `splunk`, `chronicle`) normalize into the exact same validated `GraphSnapshot` v1 model.
 
 ---
 

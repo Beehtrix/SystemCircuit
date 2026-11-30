@@ -79,9 +79,21 @@ Related messages: `identifier contains disallowed characters (allowed: [A-Za-z0-
 
 ### `artifact integrity check failed for '<path>' in run '<run_id>': expected sha256 <a>, got <b>`
 
-**Cause.** A stored file was edited, truncated, or replaced after import. Over HTTP this is `409 INTEGRITY_FAILED` from `/v1/evidence/{run_id}`.
+**Cause.** A stored file was edited, truncated, or replaced after import. Every read of a stored artifact re-checks its digest, so any command or request that touches the file fails. Over HTTP this is `409 INTEGRITY_FAILED` from the manifest, graph, evidence, comparison, and simulation endpoints.
 
 **Fix.** Treat the run as untrusted. Re-import it from the original telemetry under a new run ID.
+
+### The critical path has a `CAUSALITY_CONFLICT` warning
+
+**Cause.** A span link (or an edge in a pre-built graph) says span B waited for span A, but B started before A finished, beyond the clock tolerance (0 for `monotonic_local` clocks, 1 ms otherwise). The edge was ignored, and confidence was capped at `medium`. The warning's `node_ids` names the source and target.
+
+**Fix.** Check the instrumentation that records the link: it may point the wrong way, or link to a span that ran concurrently rather than one that was awaited. Clock skew between hosts can cause it too.
+
+### The critical path has an `INFERRED_SIBLING_ORDER` warning
+
+**Cause.** The trace has only parent/child spans, so the order of some sibling spans was inferred from their timestamps: a child that started after a sibling ended is treated as waiting for it. Confidence is capped at `high`.
+
+**Fix.** Nothing, if the inference is right. To record the dependency explicitly, add span links between the siblings, typed with `systemcircuit.edge.kind` where needed. See [Where blocking edges come from](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
 
 ## The server will not start
 
@@ -159,6 +171,12 @@ The body is the same for every cause. Look at the server's stderr for a line sta
 
 **Fix.** Add the scope to the key entry or token, or use `runs:*`.
 
+### `403 {"code":"TENANT_MISMATCH"}` on `/v1/events/cloudevents`
+
+**Cause.** The CloudEvent's `systemcircuittenantid` names a tenant other than the one your credential belongs to.
+
+**Fix.** Remove the attribute, or send the event with a credential for that tenant. The tenant always comes from the credential.
+
 ### `403 {"code":"PERMISSION_DENIED"}` on an experiment
 
 **Cause.** The manifest was denied: `experiment manifest is not approved (approved=false)`, `experiments targeting production are denied by default`, `environment '<env>' is not in policy.allowed_environments`, `external writes are denied by default unless separately authorized`, or `experiment manifest expired`.
@@ -233,7 +251,7 @@ The log shows `transient failure importing run '<run_id>', leaving message for r
 
 **Cause.** The `object_store` builder could not find credentials or configuration.
 
-**Fix.** Provide credentials through environment variables or workload identity. For S3, remember that the region comes from `?region=` in the URI (default `us-east-1`), not from `AWS_REGION`. For S3-compatible stores, add `?endpoint=http(s)://...`.
+**Fix.** Provide credentials through environment variables or workload identity. For S3, the region comes from `?region=` in the URI when present; otherwise from `AWS_REGION`, then `AWS_DEFAULT_REGION`, and finally `us-east-1`. For S3-compatible stores, add `?endpoint=http(s)://...`.
 
 ### `failed to list cloud objects: ...`
 

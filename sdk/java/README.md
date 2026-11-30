@@ -6,6 +6,8 @@ Enforces the exact SystemCircuit `v1.0.0` attribute contract and `SECURITY.md` s
 
 ## Maven Dependency
 
+The artifact is **not yet published to Maven Central**. Install it into your local Maven repository from source first (`mvn -f sdk/java/pom.xml install`), then reference it:
+
 ```xml
 <dependency>
     <groupId>io.systemcircuit</groupId>

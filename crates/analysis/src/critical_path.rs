@@ -8,6 +8,19 @@
 //!   [`EdgeType::Inferred`] (low-confidence heuristic).
 //! - Activity weights use each node's exclusive duration (`exclusive_duration_ns.unwrap_or(duration_ns)`)
 //!   so nested parent and child spans are never double-counted.
+//!
+//! Dependencies derived from timestamps (so plain OpenTelemetry parent/child trees, which carry no
+//! explicit blocking edges, still yield a complete critical path):
+//! - **Containment completion**: a child that starts and ends inside its parent's interval must
+//!   finish before the parent can finish (child → parent). Children that outlive their parent are
+//!   detached (fire-and-forget) and get no edge.
+//! - **Sibling sequencing**: under the same parent, a child that starts after a sibling ended is
+//!   treated as waiting for it (sibling → child), using only the minimal set of such edges.
+//!   Because this ordering is inferred from timing, evidence confidence is capped at `High`.
+//!
+//! Explicit blocking edges whose timestamps contradict happens-before (the target starts before
+//! the source finishes, beyond a clock tolerance) are ignored and reported with
+//! [`WARNING_CAUSALITY_CONFLICT`]; the result's confidence is then capped at `Medium`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,6 +32,24 @@ use systemcircuit_contracts::{
 };
 
 use crate::ALGORITHM_VERSION;
+
+/// Warning code: an explicit blocking edge was ignored because its timestamps contradict it
+/// (the target started before the source finished).
+pub const WARNING_CAUSALITY_CONFLICT: &str = "CAUSALITY_CONFLICT";
+
+/// Warning code: sibling ordering was inferred from timestamps (no explicit blocking edges).
+pub const WARNING_INFERRED_SIBLING_ORDER: &str = "INFERRED_SIBLING_ORDER";
+
+/// Clock tolerance applied to timestamp comparisons. Zero for a single monotonic clock; spans
+/// from different hosts may disagree by small amounts even when clocks are synchronized.
+fn causality_tolerance_ns(clock_quality: ClockQuality) -> i64 {
+    match clock_quality {
+        ClockQuality::MonotonicLocal => 0,
+        ClockQuality::SynchronizedUtc
+        | ClockQuality::UnsynchronizedSkewSuspected
+        | ClockQuality::Unknown => 1_000_000,
+    }
+}
 
 /// Per-node earliest/latest schedule timings, slack, and criticality flags.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +129,65 @@ struct ActiveDag<'a> {
     adj: BTreeMap<String, BTreeSet<String>>,
     rev: BTreeMap<String, BTreeSet<String>>,
     in_degree: BTreeMap<String, usize>,
+    /// Explicit blocking edges ignored because timestamps contradict them.
+    conflicting_edges: Vec<(String, String)>,
+    /// Number of sibling-sequencing edges inferred from timestamps.
+    inferred_sibling_edges: usize,
+}
+
+/// Dependencies derived from `ParentOf` containment and sibling timing (see module docs).
+fn derived_containment_edges(
+    snapshot: &GraphSnapshot,
+    nodes: &BTreeMap<String, &GraphNode>,
+    tolerance_ns: i64,
+) -> (Vec<(String, String)>, usize) {
+    let mut children: BTreeMap<&str, Vec<&GraphNode>> = BTreeMap::new();
+    for edge in &snapshot.edges {
+        if edge.edge_type != EdgeType::ParentOf {
+            continue;
+        }
+        let (Some(parent), Some(child)) = (nodes.get(&edge.source), nodes.get(&edge.target)) else {
+            continue;
+        };
+        // Only children contained in the parent's interval block its completion.
+        if child.end_utc_ns <= parent.end_utc_ns.saturating_add(tolerance_ns)
+            && child.start_utc_ns.saturating_add(tolerance_ns) >= parent.start_utc_ns
+        {
+            children.entry(parent.id.as_str()).or_default().push(child);
+        }
+    }
+
+    let mut edges = Vec::new();
+    let mut sibling_edges = 0usize;
+    for (parent_id, mut kids) in children {
+        kids.sort_by(|a, b| (a.end_utc_ns, a.id.as_str()).cmp(&(b.end_utc_ns, b.id.as_str())));
+        for kid in &kids {
+            edges.push((kid.id.clone(), parent_id.to_owned()));
+            // Candidates: other siblings that started before `kid` and finished by the time it
+            // started (within clock tolerance). `kids` is sorted by end, so they form a prefix.
+            let cutoff = kid.start_utc_ns.saturating_add(tolerance_ns);
+            let prefix = &kids[..kids.partition_point(|s| s.end_utc_ns <= cutoff)];
+            let is_candidate =
+                |s: &&&GraphNode| s.id != kid.id && s.start_utc_ns < kid.start_utc_ns;
+            let Some(latest_candidate_start) = prefix
+                .iter()
+                .filter(is_candidate)
+                .map(|s| s.start_utc_ns)
+                .max()
+            else {
+                continue;
+            };
+            // Minimal predecessor set: candidates still running when the last candidate started
+            // (anything that ended earlier is already implied through that candidate).
+            for sibling in prefix.iter().filter(is_candidate) {
+                if sibling.end_utc_ns >= latest_candidate_start {
+                    edges.push((sibling.id.clone(), kid.id.clone()));
+                    sibling_edges += 1;
+                }
+            }
+        }
+    }
+    (edges, sibling_edges)
 }
 
 /// Intermediate forward/backward topological DP schedule.
@@ -121,8 +211,56 @@ pub fn critical_path(
     snapshot: &GraphSnapshot,
     outcome_node_id: Option<&str>,
 ) -> Result<PathResult, ContractError> {
-    let dag = build_active_dag(snapshot, outcome_node_id)?;
-    let topo_order = topological_sort_kahn(&dag)?;
+    critical_path_inner(snapshot, outcome_node_id, None)
+}
+
+/// Fixed-DAG variant of [`critical_path`] for counterfactual simulation.
+///
+/// The dependency graph (explicit edges, ignored conflicting edges, and timestamp-derived
+/// containment/sibling edges) is built from the *observed* `snapshot`; only the scheduling weights
+/// (exclusive durations) of the nodes in `exclusive_overrides_ns` are replaced. Changing a
+/// duration therefore never changes which dependencies exist.
+pub fn critical_path_with_weight_overrides(
+    snapshot: &GraphSnapshot,
+    outcome_node_id: Option<&str>,
+    exclusive_overrides_ns: &BTreeMap<String, u64>,
+) -> Result<PathResult, ContractError> {
+    critical_path_inner(snapshot, outcome_node_id, Some(exclusive_overrides_ns))
+}
+
+fn critical_path_inner(
+    snapshot: &GraphSnapshot,
+    outcome_node_id: Option<&str>,
+    exclusive_overrides_ns: Option<&BTreeMap<String, u64>>,
+) -> Result<PathResult, ContractError> {
+    // A trace with a parent/child hierarchy and a single root measures that root's completion:
+    // the request's latency. Work that outlives the root (fire-and-forget) is excluded.
+    let implicit_root = if outcome_node_id.is_none() {
+        single_parent_root(snapshot)
+    } else {
+        None
+    };
+    let outcome_node_id = outcome_node_id.or(implicit_root.as_deref());
+    // A declared cycle is invalid input: reject it before any timestamp-based filtering.
+    reject_declared_cycles(snapshot)?;
+    let mut dag = build_active_dag(snapshot, outcome_node_id, true)?;
+    let topo_order = match topological_sort_kahn(&dag) {
+        Ok(order) => order,
+        // Timestamp-derived edges are consistent by construction, but if clock tolerance ever
+        // lets them close a cycle with explicit edges, fall back to explicit edges only.
+        Err(_) if dag.inferred_sibling_edges > 0 || has_parent_of(snapshot) => {
+            dag = build_active_dag(snapshot, outcome_node_id, false)?;
+            topological_sort_kahn(&dag)?
+        }
+        Err(err) => return Err(err),
+    };
+    if let Some(overrides) = exclusive_overrides_ns {
+        for (id, weight) in overrides {
+            if let Some(slot) = dag.weights.get_mut(id) {
+                *slot = *weight;
+            }
+        }
+    }
     let schedule = run_dp(&topo_order, &dag, outcome_node_id)?;
 
     let (has_critical_path_ties, tie_critical_nodes) =
@@ -158,15 +296,16 @@ pub fn critical_path(
         );
     }
 
-    let evidence = build_critical_path_evidence(
-        snapshot,
-        outcome_node_id,
-        schedule.critical_path_duration_ns,
+    let warnings = analysis_warnings(snapshot, &dag);
+
+    let summary = PathSummary {
+        critical_path_duration_ns: schedule.critical_path_duration_ns,
         observed_wall_duration_ns,
         unexplained_gap_ns,
         is_lower_bound_only,
         has_critical_path_ties,
-    )?;
+    };
+    let evidence = build_critical_path_evidence(snapshot, outcome_node_id, &summary, &dag)?;
 
     Ok(PathResult {
         trace_id: snapshot.trace_id.clone(),
@@ -180,15 +319,210 @@ pub fn critical_path(
         node_timings,
         completeness: snapshot.completeness,
         clock_quality: snapshot.clock_quality,
-        warnings: snapshot.warnings.clone(),
+        warnings,
         evidence,
     })
+}
+
+/// Rejects snapshots whose explicit blocking edges form a cycle.
+fn reject_declared_cycles(snapshot: &GraphSnapshot) -> Result<(), ContractError> {
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut in_degree: BTreeMap<&str, usize> = BTreeMap::new();
+    for node in &snapshot.nodes {
+        in_degree.entry(node.id.as_str()).or_insert(0);
+    }
+    for edge in &snapshot.edges {
+        if is_blocking_edge(edge.edge_type) {
+            adj.entry(edge.source.as_str())
+                .or_default()
+                .push(edge.target.as_str());
+            *in_degree.entry(edge.target.as_str()).or_insert(0) += 1;
+            in_degree.entry(edge.source.as_str()).or_insert(0);
+        }
+    }
+    let mut ready: Vec<&str> = in_degree
+        .iter()
+        .filter(|&(_, &d)| d == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = ready.pop() {
+        visited += 1;
+        for v in adj.get(u).map(Vec::as_slice).unwrap_or_default() {
+            if let Some(d) = in_degree.get_mut(v) {
+                *d -= 1;
+                if *d == 0 {
+                    ready.push(v);
+                }
+            }
+        }
+    }
+    if visited != in_degree.len() {
+        return Err(ContractError::Validation(
+            "cycle detected in execution graph".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the single node with no `ParentOf` parent when the snapshot has a parent/child
+/// hierarchy and exactly one root.
+fn single_parent_root(snapshot: &GraphSnapshot) -> Option<String> {
+    if !has_parent_of(snapshot) {
+        return None;
+    }
+    let children: BTreeSet<&str> = snapshot
+        .edges
+        .iter()
+        .filter(|e| e.edge_type == EdgeType::ParentOf)
+        .map(|e| e.target.as_str())
+        .collect();
+    let mut roots = snapshot
+        .nodes
+        .iter()
+        .filter(|n| !children.contains(n.id.as_str()));
+    let root = roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    Some(root.id.clone())
+}
+
+fn has_parent_of(snapshot: &GraphSnapshot) -> bool {
+    snapshot
+        .edges
+        .iter()
+        .any(|e| e.edge_type == EdgeType::ParentOf)
+}
+
+/// Source snapshot warnings plus diagnostics produced while building the active DAG.
+fn analysis_warnings(snapshot: &GraphSnapshot, dag: &ActiveDag<'_>) -> Vec<GraphWarning> {
+    let mut warnings = snapshot.warnings.clone();
+    if !dag.conflicting_edges.is_empty() {
+        let mut node_ids: Vec<String> = dag
+            .conflicting_edges
+            .iter()
+            .flat_map(|(s, t)| [s.clone(), t.clone()])
+            .collect();
+        node_ids.sort();
+        node_ids.dedup();
+        warnings.push(GraphWarning {
+            code: WARNING_CAUSALITY_CONFLICT.to_owned(),
+            message: format!(
+                "Ignored {} blocking edge(s) whose target started before the source finished: {}",
+                dag.conflicting_edges.len(),
+                dag.conflicting_edges
+                    .iter()
+                    .map(|(s, t)| format!("{s} -> {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            node_ids,
+        });
+    }
+    if dag.inferred_sibling_edges > 0 {
+        warnings.push(GraphWarning {
+            code: WARNING_INFERRED_SIBLING_ORDER.to_owned(),
+            message: format!(
+                "Inferred {} sibling ordering(s) from timestamps (no explicit blocking edges between sibling spans)",
+                dag.inferred_sibling_edges
+            ),
+            node_ids: Vec::new(),
+        });
+    }
+    warnings
+}
+
+/// Explicit blocking edges, split into those kept and those ignored because the target started
+/// before the source finished (beyond `tolerance_ns`).
+#[allow(clippy::type_complexity)]
+fn explicit_blocking_edges(
+    snapshot: &GraphSnapshot,
+    all_nodes: &BTreeMap<String, &GraphNode>,
+    tolerance_ns: i64,
+) -> Result<(Vec<(String, String)>, Vec<(String, String)>), ContractError> {
+    let mut conflicting_edges = Vec::new();
+    let mut blocking: Vec<(String, String)> = Vec::new();
+    for edge in &snapshot.edges {
+        if !is_blocking_edge(edge.edge_type) {
+            continue;
+        }
+        let Some(source) = all_nodes.get(&edge.source) else {
+            return Err(ContractError::Validation(format!(
+                "blocking edge source node '{}' not found in snapshot",
+                edge.source
+            )));
+        };
+        let Some(target) = all_nodes.get(&edge.target) else {
+            return Err(ContractError::Validation(format!(
+                "blocking edge target node '{}' not found in snapshot",
+                edge.target
+            )));
+        };
+        // A happens-before edge whose target started before its source finished contradicts
+        // the recorded timing; chaining both would overstate the critical path.
+        if target.start_utc_ns.saturating_add(tolerance_ns) < source.end_utc_ns {
+            conflicting_edges.push((edge.source.clone(), edge.target.clone()));
+            continue;
+        }
+        blocking.push((edge.source.clone(), edge.target.clone()));
+    }
+    Ok((blocking, conflicting_edges))
+}
+
+/// Evidence confidence and the human-readable uncertainty note for a result.
+fn confidence_and_note(
+    snapshot: &GraphSnapshot,
+    summary: &PathSummary,
+    dag: &ActiveDag<'_>,
+) -> (ConfidenceClass, String) {
+    let PathSummary {
+        unexplained_gap_ns,
+        is_lower_bound_only,
+        ..
+    } = *summary;
+    let confidence = if is_lower_bound_only {
+        ConfidenceClass::Low
+    } else if snapshot.clock_quality == ClockQuality::Unknown
+        || unexplained_gap_ns > 0
+        || !dag.conflicting_edges.is_empty()
+    {
+        ConfidenceClass::Medium
+    } else if dag.inferred_sibling_edges > 0 {
+        ConfidenceClass::High
+    } else {
+        ConfidenceClass::Exact
+    };
+
+    let uncertainty_note = if is_lower_bound_only {
+        format!(
+            "lower_bound_only: completeness={:?}, clock_quality={:?}, unexplained_gap_ns={unexplained_gap_ns}",
+            snapshot.completeness, snapshot.clock_quality
+        )
+    } else if unexplained_gap_ns > 0 {
+        format!(
+            "unexplained_wall_gap_ns={unexplained_gap_ns} between observed wall duration and blocking critical path"
+        )
+    } else if !dag.conflicting_edges.is_empty() {
+        format!(
+            "ignored {} blocking edge(s) whose timestamps contradict happens-before",
+            dag.conflicting_edges.len()
+        )
+    } else if dag.inferred_sibling_edges > 0 {
+        "deterministic topological DP; sibling ordering inferred from timestamps".to_owned()
+    } else {
+        "exact deterministic topological DP over complete monotonic/synchronized blocking DAG"
+            .to_owned()
+    };
+    (confidence, uncertainty_note)
 }
 
 fn build_active_dag<'a>(
     snapshot: &'a GraphSnapshot,
     outcome_node_id: Option<&str>,
+    derive_from_timestamps: bool,
 ) -> Result<ActiveDag<'a>, ContractError> {
+    let tolerance_ns = causality_tolerance_ns(snapshot.clock_quality);
     let mut all_nodes: BTreeMap<String, &'a GraphNode> = BTreeMap::new();
     let mut all_weights: BTreeMap<String, u64> = BTreeMap::new();
 
@@ -212,30 +546,22 @@ fn build_active_dag<'a>(
         full_rev.insert(id.clone(), BTreeSet::new());
     }
 
-    for edge in &snapshot.edges {
-        if !is_blocking_edge(edge.edge_type) {
-            continue;
-        }
-        if !all_nodes.contains_key(&edge.source) {
-            return Err(ContractError::Validation(format!(
-                "blocking edge source node '{}' not found in snapshot",
-                edge.source
-            )));
-        }
-        if !all_nodes.contains_key(&edge.target) {
-            return Err(ContractError::Validation(format!(
-                "blocking edge target node '{}' not found in snapshot",
-                edge.target
-            )));
-        }
-        full_adj
-            .entry(edge.source.clone())
-            .or_default()
-            .insert(edge.target.clone());
+    let (mut blocking, conflicting_edges) =
+        explicit_blocking_edges(snapshot, &all_nodes, tolerance_ns)?;
+
+    let mut inferred_sibling_edges = 0;
+    if derive_from_timestamps {
+        let (derived, siblings) = derived_containment_edges(snapshot, &all_nodes, tolerance_ns);
+        inferred_sibling_edges = siblings;
+        blocking.extend(derived);
+    }
+
+    for (source, target) in blocking {
         full_rev
-            .entry(edge.target.clone())
+            .entry(target.clone())
             .or_default()
-            .insert(edge.source.clone());
+            .insert(source.clone());
+        full_adj.entry(source).or_default().insert(target);
     }
 
     let active_ids: BTreeSet<String> = if let Some(target) = outcome_node_id {
@@ -289,6 +615,8 @@ fn build_active_dag<'a>(
         adj,
         rev,
         in_degree,
+        conflicting_edges,
+        inferred_sibling_edges,
     })
 }
 
@@ -517,11 +845,30 @@ fn build_critical_path_limitations(
     unexplained_gap_ns: u64,
     is_lower_bound_only: bool,
     has_critical_path_ties: bool,
+    dag: &ActiveDag<'_>,
+    outcome_node_id: Option<&str>,
 ) -> Vec<String> {
     let mut limitations = vec![
         "Observational critical path derived from recorded telemetry; does not establish causal effect without controlled experimentation.".to_owned(),
-        "Blocking dependency semantics include FollowsFrom, Awaits, and ResourceDependency edges only; ParentOf containment and fire-and-forget Message edges are excluded.".to_owned(),
+        "Blocking dependencies: explicit FollowsFrom, Awaits, and ResourceDependency edges, plus timestamp-derived containment completion (a contained child finishes before its parent) and sibling sequencing; fire-and-forget Message edges and children that outlive their parent are excluded.".to_owned(),
     ];
+    if let Some(target) = outcome_node_id {
+        limitations.push(format!(
+            "Scoped to outcome node '{target}' (the trace's single root span unless an outcome was requested); spans that are not its blocking ancestors, such as work that outlives it, are excluded."
+        ));
+    }
+    if dag.inferred_sibling_edges > 0 {
+        limitations.push(format!(
+            "{} sibling ordering(s) were inferred from timestamps: siblings that did not overlap are assumed to have run in sequence.",
+            dag.inferred_sibling_edges
+        ));
+    }
+    if !dag.conflicting_edges.is_empty() {
+        limitations.push(format!(
+            "{} explicit blocking edge(s) were ignored because their timestamps contradict them (see warning {WARNING_CAUSALITY_CONFLICT}).",
+            dag.conflicting_edges.len()
+        ));
+    }
     if is_lower_bound_only {
         limitations.push(format!(
             "Critical-path duration is a lower bound only due to completeness={:?} and clock_quality={:?}.",
@@ -545,25 +892,32 @@ fn build_critical_path_limitations(
     limitations
 }
 
-fn build_critical_path_evidence(
-    snapshot: &GraphSnapshot,
-    outcome_node_id: Option<&str>,
+/// Headline numbers of a critical-path result, used to build its evidence record.
+struct PathSummary {
     critical_path_duration_ns: u64,
     observed_wall_duration_ns: u64,
     unexplained_gap_ns: u64,
     is_lower_bound_only: bool,
     has_critical_path_ties: bool,
+}
+
+fn build_critical_path_evidence(
+    snapshot: &GraphSnapshot,
+    outcome_node_id: Option<&str>,
+    summary: &PathSummary,
+    dag: &ActiveDag<'_>,
 ) -> Result<EvidenceRecord, ContractError> {
+    let PathSummary {
+        critical_path_duration_ns,
+        observed_wall_duration_ns,
+        unexplained_gap_ns,
+        is_lower_bound_only,
+        has_critical_path_ties,
+    } = *summary;
     let source_hash = ArtifactHash::from_canonical_json(snapshot)?;
     let hash_prefix = &source_hash.value[..12];
 
-    let confidence = if is_lower_bound_only {
-        ConfidenceClass::Low
-    } else if snapshot.clock_quality == ClockQuality::Unknown || unexplained_gap_ns > 0 {
-        ConfidenceClass::Medium
-    } else {
-        ConfidenceClass::Exact
-    };
+    let (confidence, uncertainty_note) = confidence_and_note(snapshot, summary, dag);
 
     let uncertainty_ns = if unexplained_gap_ns > 0 {
         Some(unexplained_gap_ns)
@@ -581,25 +935,13 @@ fn build_critical_path_evidence(
         Some(10_000)
     };
 
-    let uncertainty_note = if is_lower_bound_only {
-        format!(
-            "lower_bound_only: completeness={:?}, clock_quality={:?}, unexplained_gap_ns={unexplained_gap_ns}",
-            snapshot.completeness, snapshot.clock_quality
-        )
-    } else if unexplained_gap_ns > 0 {
-        format!(
-            "unexplained_wall_gap_ns={unexplained_gap_ns} between observed wall duration and blocking critical path"
-        )
-    } else {
-        "exact deterministic topological DP over complete monotonic/synchronized blocking DAG"
-            .to_owned()
-    };
-
     let limitations = build_critical_path_limitations(
         snapshot,
         unexplained_gap_ns,
         is_lower_bound_only,
         has_critical_path_ties,
+        dag,
+        outcome_node_id,
     );
 
     let qualifier = if is_lower_bound_only {

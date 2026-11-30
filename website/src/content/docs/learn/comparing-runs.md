@@ -81,7 +81,7 @@ Example from the quickstart (one trace per side, so p50 and p95 are the same val
 | `order.payment` | 23.37 ms | 20.97 ms | -2,393,800 |
 | `order.validate` | 3.3 µs | 15.6 µs | +12,300 |
 
-`order.validate` got slower in absolute terms, but it is off the critical path on both sides, so it has no effect on latency. Always read deltas together with the critical-path columns.
+`order.payment` got 2.4 ms faster, but it runs in parallel with the slower `order.inventory` and has no critical-path time on either side, so the gain does not shorten the request. `order.validate` is on the critical path on both sides, so its 12.3 µs regression does add to latency. Always read deltas together with the critical-path columns.
 
 :::note
 A single trace per side is enough to try the tool, not to draw conclusions. For a real comparison, import many traces per run under the same workload and look at the distributions. To prove that a change caused an improvement, run a controlled [experiment](/SystemCircuit/learn/experiments/).
@@ -141,7 +141,7 @@ Each matched operation gets a confidence level:
 | `high` | The operation maps to more than one span on either side (1:N or N:1). |
 | `exact` | None of the above. |
 
-The quickstart comparison reports `medium` for every operation because both traces are plain span trees with small unexplained gaps (see [Plain span trees](/SystemCircuit/learn/critical-path/#plain-span-trees)).
+The quickstart comparison reports `exact` for most operations and `high` for `order.payment`, which maps one C# span to two Rust spans (1:N). Both traces are plain span trees, so the comparison also carries the `INFERRED_SIBLING_ORDER` warning (see [Plain span trees](/SystemCircuit/learn/critical-path/#plain-span-trees)).
 
 ## Provenance
 

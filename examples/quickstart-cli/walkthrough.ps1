@@ -135,7 +135,7 @@ try {
         "--store", $storeDir
     )
     $comparePath = Join-Path $outDir "compare.json"
-    Set-Content -Path $comparePath -Value $compareJson -Encoding utf8
+    [System.IO.File]::WriteAllText($comparePath, $compareJson, [System.Text.UTF8Encoding]::new($false))
     $compareObj = $compareJson | ConvertFrom-Json
     Write-Host ("  baseline={0} candidate={1} compared_operations={2} warnings={3}" -f `
         $compareObj.baseline_run_id, `
@@ -167,7 +167,7 @@ try {
         "--store", $storeDir
     )
     $simBranchAPath = Join-Path $outDir "simulate-branch-a.json"
-    Set-Content -Path $simBranchAPath -Value $simBranchAJson -Encoding utf8
+    [System.IO.File]::WriteAllText($simBranchAPath, $simBranchAJson, [System.Text.UTF8Encoding]::new($false))
     $simBranchAObj = $simBranchAJson | ConvertFrom-Json
     Write-Host ("  branch_a -> 30ms (critical):     baseline_ns={0} simulated_ns={1} savings_ns={2} path_switched={3} critical_path=[{4}]" -f `
         $simBranchAObj.baseline_critical_path_ns, `

@@ -9,11 +9,13 @@ description: Short definitions of the terms used across the SystemCircuit docume
 
 **`awaits` edge**: A blocking edge meaning the target could not continue until the source finished, such as a join. See [Core concepts](/SystemCircuit/learn/concepts/#from-span-tree-to-execution-graph).
 
-**Blocking edge**: An edge used to compute the critical path: `follows_from`, `awaits`, or `resource_dependency`. `parent_of`, `message`, and `inferred` edges do not block. See [Core concepts](/SystemCircuit/learn/concepts/#from-span-tree-to-execution-graph).
+**Blocking edge**: An edge used to compute the critical path: `follows_from`, `awaits`, or `resource_dependency`. `message` and `inferred` edges do not block. `parent_of` edges do not block by themselves, but the analysis derives containment-completion and sibling-sequencing dependencies from them. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
 
 **Bootstrap confidence interval**: A 95% interval for the difference between candidate and baseline, computed by resampling independent run means 2,000 times with a recorded seed. See [Controlled experiments](/SystemCircuit/learn/experiments/#stage-d-bootstrap-confidence-intervals).
 
 **Canonical operation ID**: A stable, business-level name for what a span does, such as `order.payment`, taken from the `systemcircuit.operation.id` attribute. Attribution and comparison group by it. See [Comparing runs](/SystemCircuit/learn/comparing-runs/#canonical-operation-ids).
+
+**`CAUSALITY_CONFLICT`**: A critical-path warning raised when an explicit blocking edge is ignored because its target started before its source finished. Confidence is capped at `medium`. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
 
 **Clipped-interval exclusive time**: Exclusive time computed by clipping each child to its parent's interval and subtracting the union of the clipped intervals, so overlapping children are counted once. See [Core concepts](/SystemCircuit/learn/concepts/#clipped-interval-exclusive-time).
 
@@ -23,7 +25,9 @@ description: Short definitions of the terms used across the SystemCircuit docume
 
 **Completeness**: A graph field recording whether data is missing: `complete`, `partial_missing_spans`, `sampled`, or `incomplete_unknown_gap`. See [Core concepts](/SystemCircuit/learn/concepts/#completeness).
 
-**Content addressing**: Identifying each stored artifact by its SHA-256 digest, recorded in the run's `manifest.json`, so any change is detectable. See [Architecture](/SystemCircuit/learn/architecture/#the-content-addressed-store).
+**Containment completion**: A dependency derived from timestamps: a child span that starts and ends inside its parent's interval must finish before the parent can finish. Children that outlive their parent are detached and get no dependency. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
+
+**Content addressing**: Identifying each stored artifact by its SHA-256 digest, recorded in the run's `manifest.json` and re-checked on every read, so any change is detectable. See [Architecture](/SystemCircuit/learn/architecture/#the-content-addressed-store).
 
 **Critical path**: The longest chain of blocking work through a trace, weighted by exclusive time. Its length is the latency the telemetry can explain. See [Critical path and slack](/SystemCircuit/learn/critical-path/).
 
@@ -55,6 +59,8 @@ description: Short definitions of the terms used across the SystemCircuit docume
 
 **Inclusive time**: A span's full wall-clock duration, including its children (`duration_ns`). Summing it across nested spans double-counts. See [Core concepts](/SystemCircuit/learn/concepts/#inclusive-and-exclusive-time).
 
+**`INFERRED_SIBLING_ORDER`**: A critical-path warning raised when sibling ordering was inferred from timestamps. Confidence is capped at `high`. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
+
 **Interleaved repeats**: Running baseline and candidate repeats in seeded random pairs (AB or BA) so time-based drift affects both arms equally. See [Controlled experiments](/SystemCircuit/learn/experiments/#stage-c-interleaved-repeats).
 
 **Lower bound**: A critical-path length marked `is_lower_bound_only: true` because the graph is incomplete or clocks are skewed. The true value is at least this large. See [Critical path and slack](/SystemCircuit/learn/critical-path/#gaps-partial-traces-and-lower-bounds).
@@ -69,7 +75,7 @@ description: Short definitions of the terms used across the SystemCircuit docume
 
 **Outcome stratification**: Keeping successful traces and all traces in separate distributions so a candidate that fails fast does not look like a speedup. See [Comparing runs](/SystemCircuit/learn/comparing-runs/#outcome-stratification).
 
-**`parent_of` edge**: A containment edge from a parent span to its child. It does not block, because containment does not prove that the parent waited. See [Core concepts](/SystemCircuit/learn/concepts/#from-span-tree-to-execution-graph).
+**`parent_of` edge**: A containment edge from a parent span to its child. It does not block by itself; the analysis derives containment-completion and sibling-sequencing dependencies from it and from timestamps. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
 
 **Parity gate**: A check that the candidate returns the same responses as the baseline on a suite of golden vectors. If it fails, no benchmark runs. See [Controlled experiments](/SystemCircuit/learn/experiments/#stage-b-behavioral-parity).
 
@@ -89,11 +95,13 @@ description: Short definitions of the terms used across the SystemCircuit docume
 
 **Scenario ID**: The scenario a trace belongs to, from the `systemcircuit.scenario.id` attribute or the run's workload ID. Used to pair runs in a comparison. See [Comparing runs](/SystemCircuit/learn/comparing-runs/#workload-and-scenario-pairing).
 
+**Sibling sequencing**: A dependency derived from timestamps: under the same parent, a child that starts after a sibling ended is treated as waiting for it. Raises `INFERRED_SIBLING_ORDER`. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
+
 **`SIMULATED`**: The evidence class for fixed-DAG predictions. A prioritization aid, not proof. See [What-if simulation](/SystemCircuit/learn/simulation/).
 
 **Slack**: How much later a node could finish without delaying the request (`slack_ns`). Nodes with zero slack are on the critical path. See [Critical path and slack](/SystemCircuit/learn/critical-path/).
 
-**Span link**: An OpenTelemetry reference from one span to another. SystemCircuit turns links into blocking or message edges, typed by the `systemcircuit.edge.kind` attribute. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
+**Span link**: An OpenTelemetry reference from one span to another. SystemCircuit turns links into explicit blocking or message edges, typed by the `systemcircuit.edge.kind` attribute, on top of the dependencies it derives from parent/child spans. See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
 
 **Tie**: Two or more critical paths of equal length. Reported with `has_critical_path_ties` and `is_tie_critical`. See [Critical path and slack](/SystemCircuit/learn/critical-path/#ties).
 
