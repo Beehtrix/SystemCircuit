@@ -8,10 +8,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use systemcircuit_contracts::ContractError;
+use systemcircuit_contracts::{sha256_hex, ContractError};
 use systemcircuit_store::validate_safe_id;
 
 use crate::ImportJob;
@@ -735,22 +738,274 @@ impl TenantAuthProvider for BearerApiKeyAuth {
         &self,
         authorization_header: Option<&str>,
     ) -> Result<TenantContext, ContractError> {
-        let header = authorization_header.ok_or_else(|| {
-            ContractError::PermissionDenied("missing Authorization header".to_owned())
+        let token = extract_bearer_token(authorization_header)?;
+        self.tokens.get(token).cloned().ok_or_else(|| {
+            ContractError::PermissionDenied("invalid or unknown Bearer API key".to_owned())
+        })
+    }
+}
+
+fn extract_bearer_token(authorization_header: Option<&str>) -> Result<&str, ContractError> {
+    let header = authorization_header.ok_or_else(|| {
+        ContractError::PermissionDenied("missing Authorization header".to_owned())
+    })?;
+    let trimmed = header.trim();
+    let token = trimmed.strip_prefix("Bearer ").ok_or_else(|| {
+        ContractError::PermissionDenied(
+            "Authorization header must use 'Bearer <token>' scheme".to_owned(),
+        )
+    })?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err(ContractError::PermissionDenied(
+            "Bearer token must not be empty".to_owned(),
+        ));
+    }
+    Ok(token)
+}
+
+/// Compares two byte slices in constant time with respect to their byte contents.
+///
+/// Uses bitwise XOR accumulation across every byte without early return on mismatch, and passes
+/// the accumulator through [`std::hint::black_box`] to inhibit compiler short-circuiting.
+/// Pure Rust with `#![forbid(unsafe_code)]`.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Maximum allowed size of an API keys JSON file (10 MiB).
+const MAX_API_KEYS_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct ApiKeyContextEntry {
+    tenant_id: String,
+    subject: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiKeyListEntry {
+    #[serde(alias = "hash", alias = "token_sha256")]
+    sha256: String,
+    tenant_id: String,
+    subject: String,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+/// Validates that `hash` is a 64-character ASCII hexadecimal SHA-256 digest and normalizes it to
+/// lowercase. Never echoes the input string in error messages to avoid leaking plaintext keys.
+fn validate_sha256_hex(hash: &str) -> Result<String, ContractError> {
+    let trimmed = hash.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ContractError::Validation(format!(
+            "API key entry must be a 64-character hex SHA-256 digest (never store plaintext keys); got length {}",
+            trimmed.len()
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn validate_tenant_context(context: &TenantContext) -> Result<(), ContractError> {
+    validate_safe_id(&context.tenant_id).map_err(|err| {
+        ContractError::Validation(format!(
+            "invalid tenant_id '{}' in API key entry: {err}",
+            context.tenant_id
+        ))
+    })?;
+    if context.subject.trim().is_empty() {
+        return Err(ContractError::Validation(format!(
+            "subject must not be empty for tenant '{}'",
+            context.tenant_id
+        )));
+    }
+    Ok(())
+}
+
+/// Bearer API key authentication provider storing ONLY lowercase SHA-256 hex hashes of API keys.
+///
+/// Plaintext API keys are never persisted or retained in memory. Incoming `Authorization: Bearer`
+/// tokens are hashed with SHA-256 and compared against every stored digest in constant time
+/// (scanning all entries without early return to avoid timing leaks).
+#[derive(Default, Clone)]
+pub struct HashedBearerApiKeyAuth {
+    hashed_tokens: BTreeMap<String, TenantContext>,
+}
+
+impl fmt::Debug for HashedBearerApiKeyAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HashedBearerApiKeyAuth")
+            .field("key_count", &self.hashed_tokens.len())
+            .finish()
+    }
+}
+
+impl HashedBearerApiKeyAuth {
+    /// Creates an empty [`HashedBearerApiKeyAuth`] registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Computes the lowercase SHA-256 hex digest of a plaintext API key.
+    #[must_use]
+    pub fn hash_api_key(plaintext_key: &str) -> String {
+        sha256_hex(plaintext_key.as_bytes())
+    }
+
+    /// Constructs a [`HashedBearerApiKeyAuth`] from a map of `sha256_hex -> TenantContext`,
+    /// validating every key is a 64-character hex SHA-256 digest and every `tenant_id` is safe.
+    pub fn from_hashed_map(
+        entries: BTreeMap<String, TenantContext>,
+    ) -> Result<Self, ContractError> {
+        let mut auth = Self::new();
+        for (hash, context) in entries {
+            auth.insert_hash(&hash, context)?;
+        }
+        Ok(auth)
+    }
+
+    /// Registers a single SHA-256 hashed API key mapped to `context`.
+    ///
+    /// Rejects non-64-hex digests (such as plaintext keys), unsafe `tenant_id`s, and empty
+    /// subjects.
+    pub fn insert_hash(
+        &mut self,
+        sha256_hex_hash: &str,
+        context: TenantContext,
+    ) -> Result<(), ContractError> {
+        let normalized_hash = validate_sha256_hex(sha256_hex_hash)?;
+        validate_tenant_context(&context)?;
+        self.hashed_tokens.insert(normalized_hash, context);
+        Ok(())
+    }
+
+    /// Returns the number of registered hashed API keys.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.hashed_tokens.len()
+    }
+
+    /// Returns `true` if no API keys are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.hashed_tokens.is_empty()
+    }
+
+    /// Loads hashed API keys from a JSON file on disk.
+    ///
+    /// Accepts either:
+    /// - A JSON object map:
+    ///   `{ "<sha256-hex>": { "tenant_id": "...", "subject": "...", "scopes": [...] } }`
+    /// - A JSON object with a `"keys"` array:
+    ///   `{ "keys": [ { "sha256": "<sha256-hex>", "tenant_id": "...", "subject": "...", "scopes": [...] } ] }`
+    ///
+    /// Strictly validates that every key is a 64-character hex SHA-256 digest (rejecting
+    /// plaintext keys) and every `tenant_id` passes [`validate_safe_id`].
+    pub fn from_json_file(path: &Path) -> Result<Self, ContractError> {
+        let meta = fs::metadata(path).map_err(|err| {
+            ContractError::Validation(format!(
+                "failed to stat API keys file '{}': {err}",
+                path.display()
+            ))
         })?;
-        let trimmed = header.trim();
-        let token = trimmed.strip_prefix("Bearer ").ok_or_else(|| {
-            ContractError::PermissionDenied(
-                "Authorization header must use 'Bearer <token>' scheme".to_owned(),
+        if meta.len() > MAX_API_KEYS_FILE_BYTES {
+            return Err(ContractError::LimitExceeded(format!(
+                "API keys file '{}' size ({} bytes) exceeds maximum allowed ({MAX_API_KEYS_FILE_BYTES} bytes)",
+                path.display(),
+                meta.len()
+            )));
+        }
+        let raw = fs::read(path).map_err(|err| {
+            ContractError::Validation(format!(
+                "failed to read API keys file '{}': {err}",
+                path.display()
+            ))
+        })?;
+        Self::from_json_bytes(&raw)
+    }
+
+    /// Parses hashed API keys from JSON bytes (same schema as [`Self::from_json_file`]).
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, ContractError> {
+        let value: serde_json::Value = serde_json::from_slice(raw).map_err(|err| {
+            ContractError::Serialization(format!("failed to parse API keys JSON: {err}"))
+        })?;
+        let obj = value.as_object().ok_or_else(|| {
+            ContractError::Validation(
+                "API keys JSON root must be an object (hash map or { \"keys\": [...] })".to_owned(),
             )
         })?;
-        let token = token.trim();
-        if token.is_empty() {
-            return Err(ContractError::PermissionDenied(
-                "Bearer token must not be empty".to_owned(),
-            ));
+
+        let mut auth = Self::new();
+
+        if obj.len() == 1 && obj.get("keys").is_some_and(serde_json::Value::is_array) {
+            let entries: Vec<ApiKeyListEntry> = serde_json::from_value(obj["keys"].clone())
+                .map_err(|err| {
+                    ContractError::Serialization(format!(
+                        "failed to parse API keys 'keys' array: {err}"
+                    ))
+                })?;
+            for entry in entries {
+                let context = TenantContext {
+                    tenant_id: entry.tenant_id,
+                    subject: entry.subject,
+                    scopes: entry.scopes,
+                };
+                auth.insert_hash(&entry.sha256, context)?;
+            }
+            return Ok(auth);
         }
-        self.tokens.get(token).cloned().ok_or_else(|| {
+
+        for (hash, entry_val) in obj {
+            let entry: ApiKeyContextEntry =
+                serde_json::from_value(entry_val.clone()).map_err(|err| {
+                    ContractError::Serialization(format!(
+                        "failed to parse API key context entry: {err}"
+                    ))
+                })?;
+            let context = TenantContext {
+                tenant_id: entry.tenant_id,
+                subject: entry.subject,
+                scopes: entry.scopes,
+            };
+            auth.insert_hash(hash, context)?;
+        }
+
+        Ok(auth)
+    }
+}
+
+impl TenantAuthProvider for HashedBearerApiKeyAuth {
+    fn provider_name(&self) -> &'static str {
+        "hashed-bearer-api-key"
+    }
+
+    fn authenticate(
+        &self,
+        authorization_header: Option<&str>,
+    ) -> Result<TenantContext, ContractError> {
+        let token = extract_bearer_token(authorization_header)?;
+        let candidate_hash = sha256_hex(token.as_bytes());
+        let candidate_bytes = candidate_hash.as_bytes();
+
+        // Scan every stored hash without early return to avoid timing side-channels.
+        let mut matched: Option<&TenantContext> = None;
+        for (stored_hash, ctx) in &self.hashed_tokens {
+            if constant_time_eq(stored_hash.as_bytes(), candidate_bytes) {
+                matched = Some(ctx);
+            }
+        }
+
+        matched.cloned().ok_or_else(|| {
             ContractError::PermissionDenied("invalid or unknown Bearer API key".to_owned())
         })
     }

@@ -7,11 +7,26 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Local immutable trace bundle and content-addressed evidence storage"
 
+[features]
+default = []
+cloud-object-store = ["dep:object_store", "dep:tokio", "dep:futures-util"]
+cloud-aws = ["cloud-object-store", "object_store/aws"]
+cloud-azure = ["cloud-object-store", "object_store/azure"]
+cloud-gcp = ["cloud-object-store", "object_store/gcp"]
+cloud-storage = ["cloud-aws", "cloud-azure", "cloud-gcp"]
+
 [dependencies]
+futures-util = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 systemcircuit-contracts = { path = "../contracts" }
 thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# `LocalFileSystem` (used by the object_store adapter tests) is behind the `fs` feature.
+object_store = { workspace = true, features = ["fs"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,112 @@
+{{- include "systemcircuit.validate" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "systemcircuit.fullname" . }}
+  labels:
+    {{- include "systemcircuit.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  {{- if eq .Values.storage.provider "local" }}
+  # A ReadWriteOnce volume cannot be attached to old and new pods at once.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "systemcircuit.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        {{- if and (eq .Values.auth.provider "bearer") .Values.auth.bearer.keysJson }}
+        checksum/api-keys: {{ .Values.auth.bearer.keysJson | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "systemcircuit.labels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "systemcircuit.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: server
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: {{ include "systemcircuit.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "serve"
+            - "--bind"
+            - {{ include "systemcircuit.bind" . | quote }}
+            - "--store"
+            - {{ include "systemcircuit.storeUri" . | quote }}
+            - "--events"
+            - {{ include "systemcircuit.eventsUri" . | quote }}
+            {{- if .Values.server.allowNonLoopback }}
+            - "--allow-non-loopback"
+            {{- end }}
+            {{- include "systemcircuit.authArgs" . | nindent 12 }}
+            {{- if and .Values.rateLimit.rps (gt (int .Values.rateLimit.rps) 0) }}
+            - "--rate-limit-rps"
+            - {{ .Values.rateLimit.rps | toString | quote }}
+            {{- end }}
+            {{- if and .Values.rateLimit.burst (gt (int .Values.rateLimit.burst) 0) }}
+            - "--rate-limit-burst"
+            - {{ .Values.rateLimit.burst | toString | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ int .Values.server.port }}
+              protocol: TCP
+          {{- $envFrom := include "systemcircuit.envFromSecrets" . }}
+          {{- if $envFrom }}
+          envFrom:
+            {{- $envFrom | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .Values.storage.provider "local" }}
+            - name: data
+              mountPath: {{ .Values.server.storePath | default "/data/runs" | quote }}
+            {{- end }}
+            {{- if eq .Values.auth.provider "bearer" }}
+            - name: api-keys
+              mountPath: /etc/systemcircuit/api-keys
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if eq .Values.storage.provider "local" }}
+        - name: data
+          {{- if .Values.storage.local.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "systemcircuit.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+        {{- if eq .Values.auth.provider "bearer" }}
+        - name: api-keys
+          secret:
+            secretName: {{ include "systemcircuit.apiKeysSecretName" . | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.auth.bearer.secretKey | default "keys.json" | quote }}
+                path: keys.json
+        {{- end }}

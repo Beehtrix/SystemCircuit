@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use systemcircuit_cli::{
     ExperimentPlanOutput, ExperimentRunOutput, GraphOutput, ImportOutput, PluginsResponse,
-    VersionOutput, ViewOutput,
+    VersionOutput, ViewOutput, WorkerSummary,
 };
 use systemcircuit_contracts::{
     ComparisonNodeStatus, ComparisonReport, EvidenceClass, ExperimentLimits, ExperimentManifest,
@@ -1147,4 +1147,221 @@ fn e2e_import_vendor_formats_and_plugins_command() {
             "nats",
         ]
     );
+}
+
+#[test]
+fn serve_fail_closed_auth_and_rate_limit_flags() {
+    let tmp = TempTestDir::new("serve-auth-guard");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+
+    // 1. Non-loopback + --allow-non-loopback + default --auth none (no --insecure-no-auth) -> FAIL CLOSED.
+    let out = run_sc(&[
+        "serve",
+        "--bind",
+        "0.0.0.0:8090",
+        "--allow-non-loopback",
+        "--store",
+        store_str,
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve --bind 0.0.0.0:8090 --allow-non-loopback without auth MUST fail closed"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--auth none") && stderr.contains("--insecure-no-auth"),
+        "stderr must explain fail-closed auth requirement, got: {stderr}"
+    );
+
+    // 2. --auth bearer without --api-keys-file -> FAIL.
+    let out = run_sc(&["serve", "--auth", "bearer", "--store", store_str]);
+    assert!(
+        !out.status.success(),
+        "sc serve --auth bearer without --api-keys-file MUST fail"
+    );
+    assert_eq!(
+        out.stdout,
+        Vec::<u8>::new(),
+        "stdout must be empty on error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--api-keys-file"),
+        "stderr must mention --api-keys-file, got: {stderr}"
+    );
+
+    // 3a. --auth oidc without --oidc-issuer / --oidc-audience -> FAIL validation.
+    let out = run_sc(&["serve", "--auth", "oidc", "--store", store_str]);
+    assert!(
+        !out.status.success(),
+        "sc serve --auth oidc without issuer/audience MUST fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--oidc-issuer") && stderr.contains("--oidc-audience"),
+        "stderr must mention --oidc-issuer and --oidc-audience, got: {stderr}"
+    );
+
+    // 3b. --auth oidc with issuer & audience when `oidc` feature is disabled -> clear feature-off error.
+    #[cfg(not(feature = "oidc"))]
+    {
+        let out = run_sc(&[
+            "serve",
+            "--auth",
+            "oidc",
+            "--oidc-issuer",
+            "https://issuer.example.com",
+            "--oidc-audience",
+            "systemcircuit-api",
+            "--store",
+            store_str,
+        ]);
+        assert!(
+            !out.status.success(),
+            "sc serve --auth oidc MUST fail when oidc feature is disabled"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("oidc"),
+            "stderr must name Cargo feature `oidc`, got: {stderr}"
+        );
+    }
+
+    // 4. --rate-limit-burst without --rate-limit-rps -> FAIL.
+    let out = run_sc(&["serve", "--rate-limit-burst", "10", "--store", store_str]);
+    assert!(
+        !out.status.success(),
+        "sc serve --rate-limit-burst without --rate-limit-rps MUST fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--rate-limit-rps"),
+        "stderr must mention --rate-limit-rps, got: {stderr}"
+    );
+}
+
+#[test]
+fn serve_cloud_store_uri_validation_and_feature_gate() {
+    // 1. Credential query parameters in --store URI are always rejected regardless of features.
+    let out = run_sc(&[
+        "serve",
+        "--store",
+        "s3://my-bucket/prefix?access_key=AKIAEXAMPLE",
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve with credential query param in --store MUST fail"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("credential query parameter") && stderr.contains("forbidden"),
+        "stderr must reject credential query params, got: {stderr}"
+    );
+
+    // 2. When cloud-aws is disabled, s3:// URI must fail naming 'cloud-aws'.
+    #[cfg(not(feature = "cloud-aws"))]
+    {
+        let out = run_sc(&["serve", "--store", "s3://my-bucket/prefix"]);
+        assert!(
+            !out.status.success(),
+            "sc serve --store s3://my-bucket/prefix MUST fail when cloud-aws is disabled"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cloud-aws"),
+            "stderr must name Cargo feature 'cloud-aws', got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn worker_eventgrid_push_only_and_serve_events_validation() {
+    let tmp = TempTestDir::new("worker-and-events");
+    let store_str = tmp.path().to_str().unwrap();
+
+    // 1. sc worker --from eventgrid://... must return push-only guidance and exit nonzero.
+    let out = run_sc(&[
+        "worker",
+        "--from",
+        "eventgrid://my-topic.eastus-1.eventgrid.azure.net/api/events",
+        "--store",
+        store_str,
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc worker --from eventgrid:// MUST fail as push-only"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("push-only") && stderr.contains("/v1/events/cloudevents"),
+        "stderr must explain Event Grid is push-only and targets /v1/events/cloudevents, got: {stderr}"
+    );
+
+    // 2. sc worker --from memory:// succeeds cleanly with 0 messages processed.
+    let stdout = run_sc_ok(&[
+        "worker",
+        "--from",
+        "memory://",
+        "--store",
+        store_str,
+        "--tenant",
+        "local",
+        "--format",
+        "auto",
+        "--max-messages",
+        "5",
+    ]);
+    let summary: WorkerSummary = serde_json::from_slice(&stdout).expect("parse WorkerSummary JSON");
+    assert_eq!(summary.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(summary.broker, "memory");
+    assert_eq!(summary.tenant_id, "local");
+    assert_eq!(summary.messages_processed, 0);
+    assert_eq!(summary.messages_failed, 0);
+
+    // 3. sc serve --events with unsupported scheme fails validation.
+    let out = run_sc(&[
+        "serve",
+        "--store",
+        store_str,
+        "--events",
+        "unsupported://broker/topic",
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve --events unsupported:// MUST fail validation"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unsupported event broker URI scheme"),
+        "stderr must report unsupported event broker URI scheme, got: {stderr}"
+    );
+
+    // 4. When kafka feature is disabled, sc serve --events kafka://... must name 'kafka'.
+    #[cfg(not(feature = "kafka"))]
+    {
+        let out = run_sc(&[
+            "serve",
+            "--store",
+            store_str,
+            "--events",
+            "kafka://127.0.0.1:9092/traces",
+        ]);
+        assert!(
+            !out.status.success(),
+            "sc serve --events kafka:// MUST fail when kafka feature is disabled"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("kafka"),
+            "stderr must name Cargo feature 'kafka', got: {stderr}"
+        );
+    }
 }

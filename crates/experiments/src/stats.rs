@@ -230,11 +230,8 @@ mod tests {
         assert_eq!(s1.iter().filter(|&&a| a == Arm::Baseline).count(), 7);
         assert_eq!(s1.iter().filter(|&&a| a == Arm::Candidate).count(), 7);
 
-        for pair in s1.chunks_exact(2) {
-            assert_ne!(
-                pair[0], pair[1],
-                "each paired block must interleave A and B"
-            );
+        for [first, second] in s1.as_chunks::<2>().0 {
+            assert_ne!(first, second, "each paired block must interleave A and B");
         }
     }
 

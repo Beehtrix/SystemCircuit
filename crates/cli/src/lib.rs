@@ -25,10 +25,12 @@ use systemcircuit_contracts::{
 use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{AdapterRegistry, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
-pub use systemcircuit_server::PluginsResponse;
 use systemcircuit_server::{
-    registered_plugins, serve as serve_http, validate_bind_addr, ServerConfig,
+    registered_plugins, run_worker, serve as serve_http, validate_server_config, AuthMode,
+    OidcConfig, RateLimitConfig, ServerConfig, WorkerConfig, DEFAULT_OIDC_SCOPES_CLAIM,
+    DEFAULT_OIDC_TENANT_CLAIM,
 };
+pub use systemcircuit_server::{PluginsResponse, WorkerSummary};
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
 
@@ -190,12 +192,70 @@ pub enum Commands {
         /// Socket address to bind the HTTP listener to (loopback-only by default).
         #[arg(long, default_value = DEFAULT_SERVE_BIND)]
         bind: String,
-        /// Local run store root directory.
+        /// Run store root directory path or storage URI (`file://`, `s3://`, `azblob://`, `gcs://`).
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
-        store: PathBuf,
+        store: String,
         /// Explicit opt-in required to bind to a non-loopback address.
         #[arg(long, default_value_t = false)]
         allow_non_loopback: bool,
+        /// Authentication mode (`none`, `bearer`, `oidc`). Defaults to `none`.
+        #[arg(long, default_value = "none")]
+        auth: String,
+        /// Path to JSON file mapping SHA-256 API key hashes to tenant contexts (required for `--auth bearer`).
+        #[arg(long)]
+        api_keys_file: Option<PathBuf>,
+        /// OIDC issuer URL (required for `--auth oidc`).
+        #[arg(long)]
+        oidc_issuer: Option<String>,
+        /// Expected OIDC JWT audience (`aud`) claim (required for `--auth oidc`).
+        #[arg(long)]
+        oidc_audience: Option<String>,
+        /// OIDC JWT claim name carrying the SystemCircuit tenant identifier.
+        #[arg(long, default_value = DEFAULT_OIDC_TENANT_CLAIM)]
+        oidc_tenant_claim: String,
+        /// OIDC JWT claim name carrying authorization scopes.
+        #[arg(long, default_value = DEFAULT_OIDC_SCOPES_CLAIM)]
+        oidc_scopes_claim: String,
+        /// Optional per-tenant steady-state rate limit in requests per second.
+        #[arg(long)]
+        rate_limit_rps: Option<u64>,
+        /// Optional per-tenant token-bucket burst capacity (defaults to `--rate-limit-rps` if omitted).
+        #[arg(long)]
+        rate_limit_burst: Option<u64>,
+        /// Explicit opt-in allowing non-loopback bind with `--auth none` (emits a loud warning).
+        #[arg(long, default_value_t = false)]
+        insecure_no_auth: bool,
+        /// Require `runs:read` (GET) / `runs:write` (POST) scopes on API keys and OIDC tokens
+        /// (`runs:*` or `*` grant both). Off by default.
+        #[arg(long, default_value_t = false)]
+        require_scopes: bool,
+        /// Event broker URI for lifecycle CloudEvents (`memory://`, `nats://`, `kafka://`,
+        /// `eventhubs://`, `eventgrid://`, `sqs://`, `pubsub://`). Defaults to `memory://`.
+        #[arg(long, default_value = "memory://")]
+        events: String,
+    },
+
+    /// Run the pull-based telemetry ingest worker consuming from an event broker into a run store.
+    Worker {
+        /// Source event broker URI (`memory://`, `nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`).
+        #[arg(long)]
+        from: String,
+        /// Destination run store directory path or storage URI (`file://`, `s3://`, `azblob://`, `gcs://`).
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: String,
+        /// Target tenant identifier (`[A-Za-z0-9._-]+`).
+        #[arg(long, default_value = "local")]
+        tenant: String,
+        /// Telemetry adapter format (`auto` or explicit adapter name).
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// Where to publish lifecycle CloudEvents (`run.imported`, `import.failed`). Must be a
+        /// different topic/queue/subject than `--from`. Defaults to `memory://` (not published).
+        #[arg(long, default_value = "memory://")]
+        events: String,
+        /// Optional maximum number of messages to consume before exiting cleanly.
+        #[arg(long)]
+        max_messages: Option<usize>,
     },
 }
 
@@ -438,9 +498,82 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             bind,
             store,
             allow_non_loopback,
+            auth,
+            api_keys_file,
+            oidc_issuer,
+            oidc_audience,
+            oidc_tenant_claim,
+            oidc_scopes_claim,
+            rate_limit_rps,
+            rate_limit_burst,
+            insecure_no_auth,
+            require_scopes,
+            events,
         } => {
-            cmd_serve(&bind, &store, allow_non_loopback)?;
+            let bind_addr: SocketAddr = bind.parse().map_err(|err| {
+                ContractError::Validation(format!("invalid --bind socket address '{bind}': {err}"))
+            })?;
+            let auth_mode: AuthMode = auth.parse()?;
+            let rate_limit = resolve_rate_limit(rate_limit_rps, rate_limit_burst)?;
+            let (store_root, store_uri) = if store.contains("://") {
+                (PathBuf::from(DEFAULT_STORE_DIR), Some(store))
+            } else {
+                (PathBuf::from(store), None)
+            };
+            let oidc = match (oidc_issuer, oidc_audience) {
+                (Some(issuer_url), Some(audience)) => {
+                    let mut cfg = OidcConfig::new(issuer_url, audience);
+                    cfg.tenant_claim = oidc_tenant_claim;
+                    cfg.scopes_claim = oidc_scopes_claim;
+                    Some(cfg)
+                }
+                (Some(issuer_url), None) => {
+                    let mut cfg = OidcConfig::new(issuer_url, String::new());
+                    cfg.tenant_claim = oidc_tenant_claim;
+                    cfg.scopes_claim = oidc_scopes_claim;
+                    Some(cfg)
+                }
+                (None, Some(audience)) => {
+                    let mut cfg = OidcConfig::new(String::new(), audience);
+                    cfg.tenant_claim = oidc_tenant_claim;
+                    cfg.scopes_claim = oidc_scopes_claim;
+                    Some(cfg)
+                }
+                (None, None) => None,
+            };
+            let config = ServerConfig {
+                bind_addr,
+                store_root,
+                store_uri,
+                events_uri: Some(events),
+                allow_non_loopback,
+                auth_mode,
+                api_keys_file,
+                oidc,
+                insecure_no_auth,
+                rate_limit,
+                require_scopes,
+            };
+            cmd_serve_with_config(config)?;
             Ok("{}".to_owned())
+        }
+        Commands::Worker {
+            from,
+            store,
+            tenant,
+            format,
+            events,
+            max_messages,
+        } => {
+            let summary = cmd_worker(WorkerConfig {
+                broker_uri: from,
+                events_uri: events,
+                store_uri: store,
+                tenant_id: tenant,
+                format,
+                max_messages,
+            })?;
+            to_canonical_json_string(&summary)
         }
     }
 }
@@ -1034,10 +1167,24 @@ fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn resolve_rate_limit(
+    rps: Option<u64>,
+    burst: Option<u64>,
+) -> Result<Option<RateLimitConfig>, ContractError> {
+    match (rps, burst) {
+        (None, None) => Ok(None),
+        (Some(rps), Some(burst)) => Ok(Some(RateLimitConfig { rps, burst })),
+        (Some(rps), None) => Ok(Some(RateLimitConfig { rps, burst: rps })),
+        (None, Some(_)) => Err(ContractError::Validation(
+            "--rate-limit-burst requires --rate-limit-rps".to_owned(),
+        )),
+    }
+}
+
 /// Starts the localhost-only HTTP v1 API and live OTLP/HTTP receiver server.
 ///
 /// Fails closed with [`ContractError::PermissionDenied`] if `bind` is non-loopback and
-/// `allow_non_loopback` is `false`.
+/// `allow_non_loopback` is `false` (or if `allow_non_loopback` is `true` without auth).
 pub fn cmd_serve(
     bind: &str,
     store_dir: &Path,
@@ -1051,13 +1198,30 @@ pub fn cmd_serve(
         bind_addr,
         store_root: store_dir.to_path_buf(),
         allow_non_loopback,
+        ..ServerConfig::default()
     };
-    validate_bind_addr(&config)?;
+    cmd_serve_with_config(config)
+}
+
+/// Starts the HTTP v1 API and live OTLP/HTTP receiver server with an explicit [`ServerConfig`].
+///
+/// Enforces [`validate_server_config`] (fail-closed bind, auth, and rate-limit checks) before
+/// initializing the Tokio runtime.
+pub fn cmd_serve_with_config(config: ServerConfig) -> Result<(), ContractError> {
+    validate_server_config(&config)?;
 
     let runtime = tokio::runtime::Runtime::new().map_err(|err| {
         ContractError::Validation(format!("failed to initialize Tokio runtime: {err}"))
     })?;
     runtime.block_on(serve_http(config))
+}
+
+/// Runs the pull-based telemetry ingest worker consuming from an event broker into a run store.
+pub fn cmd_worker(config: WorkerConfig) -> Result<WorkerSummary, ContractError> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|err| {
+        ContractError::Validation(format!("failed to initialize Tokio runtime: {err}"))
+    })?;
+    runtime.block_on(run_worker(config))
 }
 
 fn to_canonical_json_string<T: Serialize>(value: &T) -> Result<String, ContractError> {

@@ -1,14 +1,20 @@
 # SystemCircuit cargo-deny policy (ADR-0006)
 # Enforces permissive SPDX licenses, zero AI/LLM runtime crates, and advisory checks.
-version = 2
+# cargo-deny v2 config format: `version = 2` belongs inside [advisories] and [licenses].
 
 [graph]
 all-features = false
 
 [advisories]
+version = 2
 ignore = []
+# Vulnerabilities fail for every crate in the graph. "Unmaintained" notices fail only for crates
+# this workspace depends on directly; transitive ones (currently `chrono` and `humantime` via
+# `object_store` / `rskafka`) are tracked upstream and cannot be replaced here.
+unmaintained = "workspace"
 
 [licenses]
+version = 2
 confidence-threshold = 0.8
 allow = [
     "Apache-2.0",
@@ -22,6 +28,9 @@ allow = [
     "MIT-0",
     "BSL-1.0",
     "CC0-1.0",
+    # webpki-roots (Mozilla CA bundle): pulled only by optional cloud/OIDC features
+    # via rustls-based HTTP clients.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]
@@ -32,7 +41,9 @@ deny = [
     { name = "ort", reason = "Zero AI/ML runtime dependency policy (ADR-0006)" },
     { name = "candle-core", reason = "Zero AI/ML runtime dependency policy (ADR-0006)" },
     { name = "tch", reason = "Zero AI/ML runtime dependency policy (ADR-0006)" },
-    { name = "reqwest", reason = "Keep core/dev dependency tree offline without HTTP client bloat" },
+    # The HTTP client may only enter through the opt-in cloud features (server event buses / OIDC,
+    # and `object_store`). CI separately asserts the default build has no network crates.
+    { name = "reqwest", wrappers = ["systemcircuit-server", "object_store"], reason = "Keep core/dev dependency tree offline without HTTP client bloat" },
 ]
 
 [sources]

@@ -7,6 +7,22 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Localhost-only HTTP API server for SystemCircuit explorer and queries"
 
+[features]
+default = []
+cloud-object-store = ["systemcircuit-store/cloud-object-store"]
+cloud-aws = ["cloud-object-store", "systemcircuit-store/cloud-aws"]
+cloud-azure = ["cloud-object-store", "systemcircuit-store/cloud-azure"]
+cloud-gcp = ["cloud-object-store", "systemcircuit-store/cloud-gcp"]
+cloud-storage = ["cloud-aws", "cloud-azure", "cloud-gcp"]
+nats = ["dep:async-nats", "dep:futures-util"]
+kafka = ["dep:rskafka", "dep:rustls", "dep:rustls-native-certs"]
+eventhubs = ["kafka"]
+eventgrid = ["dep:reqwest"]
+sqs = ["dep:aws-config", "dep:aws-sdk-sqs"]
+pubsub = ["dep:reqwest", "dep:base64"]
+event-buses = ["nats", "kafka", "eventhubs", "eventgrid", "sqs", "pubsub"]
+oidc = ["dep:jsonwebtoken", "dep:reqwest"]
+
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }
 systemcircuit-contracts = { path = "../contracts" }
@@ -15,15 +31,28 @@ systemcircuit-graph = { path = "../graph" }
 systemcircuit-ingest = { path = "../ingest" }
 systemcircuit-simulation = { path = "../simulation" }
 systemcircuit-store = { path = "../store" }
+async-nats = { workspace = true, optional = true }
+aws-config = { workspace = true, optional = true }
+aws-sdk-sqs = { workspace = true, optional = true }
 axum = { workspace = true }
+base64 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+jsonwebtoken = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rskafka = { workspace = true, optional = true }
+# rskafka takes a rustls `ClientConfig` for TLS (Azure Event Hubs, TLS Kafka).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 flate2 = { workspace = true }
 http-body-util = "0.1"
 prost = { workspace = true }
+ring = "0.17"
 tower = { version = "0.5", features = ["util"] }
 
 [lints]
