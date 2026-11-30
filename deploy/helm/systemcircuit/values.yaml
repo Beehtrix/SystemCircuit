@@ -1,15 +1,16 @@
-# SystemCircuit Helm Chart Values (Cloud-Agnostic, Multi-Tenant, 100k RPS Ready)
+# SystemCircuit Helm Chart Values (Cloud-Agnostic, Multi-Tenant)
 #
-# All cloud storage, event bus, and authentication backends are pluggable via
-# declarative provider blocks. Secrets should be injected via Kubernetes Secrets
-# (`existingSecret`) or workload identity (IRSA / Azure Workload Identity / GCP WI).
+# Every value in this file maps directly to `sc serve`, `sc worker`, or a
+# rendered Kubernetes resource. Secrets should be injected via Kubernetes
+# Secrets (`existingSecret`) or cloud workload identity annotations on the
+# ServiceAccount (EKS IRSA / Azure Workload Identity / GKE Workload Identity).
 
 replicaCount: 3
 
 image:
   repository: ghcr.io/systemcircuit/systemcircuit
   pullPolicy: IfNotPresent
-  tag: "0.1.0-alpha.0"
+  tag: ""
 
 imagePullSecrets: []
 nameOverride: ""
@@ -17,14 +18,12 @@ fullnameOverride: ""
 
 serviceAccount:
   create: true
+  # Set workload identity annotations here (e.g. eks.amazonaws.com/role-arn,
+  # azure.workload.identity/client-id, iam.gke.io/gcp-service-account).
   annotations: {}
   name: ""
 
-podAnnotations:
-  # Set to "true" once an optional Prometheus /metrics exporter sidecar or endpoint is enabled
-  prometheus.io/scrape: "false"
-  prometheus.io/port: "8090"
-  prometheus.io/path: "/metrics"
+podAnnotations: {}
 
 # Hardened non-root pod & container security contexts
 podSecurityContext:
@@ -44,28 +43,23 @@ securityContext:
 
 service:
   type: ClusterIP
-  port: 8090
+  port: 80
   targetPort: 8090
 
 # -----------------------------------------------------------------------------
-# SystemCircuit Server Runtime Settings
+# SystemCircuit Server Runtime Settings (`sc serve`)
 # -----------------------------------------------------------------------------
 server:
   # Pods bind to 0.0.0.0:8090 inside the cluster network behind Ingress/Mesh + Auth.
-  # Local desktop runs remain strictly 127.0.0.1:8090 by default.
+  # Setting allowNonLoopback=true requires auth.provider to be "bearer" or "oidc".
   bind: "0.0.0.0:8090"
   allowNonLoopback: true
+  # Local store mount path used when storage.provider == "local"
   storePath: "/data/runs"
-  maxPayloadBytes: 16777216
-  # High-throughput OTLP ingest micro-batching parameters
-  ingest:
-    microBatchMaxSpans: 4096
-    microBatchFlushMs: 250
-    maxInFlightRequests: 2048
 
 # -----------------------------------------------------------------------------
-# Pluggable Object Storage & Metadata Store (`ArtifactStore` / `MetadataIndex`)
-# Supported providers: local | aws_s3 | azure_blob | gcp_gcs | s3_compatible
+# Pluggable Object Storage (`sc serve --store` & `sc worker --store`)
+# Supported providers: local | aws_s3 | s3_compatible | azure_blob | gcp_gcs
 # -----------------------------------------------------------------------------
 storage:
   provider: "local"
@@ -81,52 +75,48 @@ storage:
     bucket: ""
     region: "us-east-1"
     prefix: "systemcircuit/runs"
-    kmsKeyArn: ""
-    # Prefer EKS IRSA annotations on serviceAccount; fallback secret optional
-    existingSecret: ""
-
-  azure_blob:
-    storageAccount: ""
-    container: "systemcircuit-runs"
-    prefix: "runs"
-    endpoint: ""
-    # Prefer Azure Workload Identity; fallback connection string secret optional
-    existingSecret: ""
-
-  gcp_gcs:
-    bucket: ""
-    projectId: ""
-    prefix: "systemcircuit/runs"
-    # Prefer GKE Workload Identity; fallback service-account JSON secret optional
+    # Prefer EKS IRSA annotations on serviceAccount; optional envFrom Secret fallback
     existingSecret: ""
 
   s3_compatible:
     endpoint: "https://minio.storage.svc.cluster.local:9000"
     bucket: "systemcircuit-runs"
     region: "us-east-1"
-    forcePathStyle: true
+    prefix: ""
+    # Optional envFrom Secret providing AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+    existingSecret: ""
+
+  azure_blob:
+    storageAccount: ""
+    container: "systemcircuit-runs"
+    prefix: "runs"
+    # Prefer Azure Workload Identity; optional envFrom Secret fallback
+    existingSecret: ""
+
+  gcp_gcs:
+    bucket: ""
+    prefix: "systemcircuit/runs"
+    # Prefer GKE Workload Identity; optional envFrom Secret fallback
     existingSecret: ""
 
 # -----------------------------------------------------------------------------
-# Pluggable Event Bus / Job Queue (`JobQueue` & CloudEvents v1.0)
+# Pluggable Event Bus (`sc serve --events` & `sc worker --from`)
 # Supported providers:
-#   in_memory | kafka | azure_event_hubs | azure_event_grid | aws_sqs | gcp_pubsub | nats
+#   in_memory | nats | kafka | azure_event_hubs | azure_event_grid | aws_sqs | gcp_pubsub
 # -----------------------------------------------------------------------------
 eventBus:
   provider: "in_memory"
-  cloudEventsSource: "urn:systemcircuit:cluster:default"
 
-  in_memory:
-    channelCapacity: 8192
+  nats:
+    host: "nats.nats.svc.cluster.local:4222"
+    stream: "SYSTEMCIRCUIT_TRACES"
+    existingSecret: ""
 
   kafka:
     brokers:
       - "kafka-bootstrap.kafka.svc.cluster.local:9092"
-    topicIngest: "systemcircuit.traces.ingest"
-    topicEvents: "systemcircuit.analysis.events"
-    consumerGroup: "systemcircuit-workers"
-    securityProtocol: "SASL_SSL"
-    saslMechanism: "SCRAM-SHA-512"
+    topic: "systemcircuit.traces.ingest"
+    groupId: "systemcircuit-workers"
     existingSecret: ""
 
   azure_event_hubs:
@@ -136,60 +126,68 @@ eventBus:
     existingSecret: ""
 
   azure_event_grid:
+    # Push-only topic endpoint (host[/path], e.g. my-topic.eastus-1.eventgrid.azure.net/api/events)
     topicEndpoint: ""
     existingSecret: ""
 
   aws_sqs:
-    queueUrl: ""
     region: "us-east-1"
-    maxNumberOfMessages: 10
-    waitTimeSeconds: 20
+    accountId: ""
+    queueName: ""
+    existingSecret: ""
 
   gcp_pubsub:
     projectId: ""
     topic: "systemcircuit-traces"
     subscription: "systemcircuit-workers"
-
-  nats:
-    url: "nats://nats.nats.svc.cluster.local:4222"
-    stream: "SYSTEMCIRCUIT_TRACES"
-    subjectPrefix: "systemcircuit.v1"
     existingSecret: ""
 
 # -----------------------------------------------------------------------------
-# Pluggable Multi-Tenant Authentication & Rate Limiting
-# Supported providers: loopback_no_auth | bearer_api_key | oidc_jwt
+# Multi-Tenant Authentication (`sc serve --auth`)
+# Supported providers: bearer | oidc | none
+# NOTE: "none" is strictly forbidden when server.allowNonLoopback is true.
 # -----------------------------------------------------------------------------
 auth:
-  provider: "loopback_no_auth"
+  provider: "bearer"
 
-  loopback_no_auth:
-    # Safe only for local developer / single-host loopback deployments
-    defaultTenantId: "default"
-
-  bearer_api_key:
-    headerName: "Authorization"
-    tenantHeaderName: "X-SystemCircuit-Tenant"
-    # Kubernetes Secret containing hashed API keys -> tenant bindings
+  bearer:
+    # Kubernetes Secret containing SHA-256 hashed API key bindings JSON
     existingSecret: "systemcircuit-api-keys"
+    secretKey: "keys.json"
 
-  oidc_jwt:
+  oidc:
     issuerUrl: ""
     audience: "systemcircuit-api"
-    jwksCacheTtlSeconds: 300
     tenantClaim: "tenant_id"
-    requiredScopes:
-      - "systemcircuit:ingest"
-      - "systemcircuit:read"
-
-  rateLimit:
-    enabled: true
-    defaultRequestsPerSecond: 2000
-    defaultBurst: 4000
-    maxSpansPerSecondPerTenant: 50000
+    scopesClaim: "scope"
 
 # -----------------------------------------------------------------------------
-# Horizontal Pod Autoscaler (HPA) — Tuned for 100,000 RPS Tail-Sampled Gateway
+# Per-Tenant Token-Bucket Rate Limiting (`sc serve --rate-limit-rps / --rate-limit-burst`)
+# -----------------------------------------------------------------------------
+rateLimit:
+  rps: 2000
+  burst: 4000
+
+# -----------------------------------------------------------------------------
+# Pull-Based Telemetry Ingest Worker (`sc worker`)
+# Rendered only when worker.enabled=true AND eventBus.provider is pull-based
+# (not "in_memory" and not push-only "azure_event_grid").
+# -----------------------------------------------------------------------------
+worker:
+  enabled: false
+  replicaCount: 1
+  tenant: "local"
+  format: "auto"
+  resources:
+    requests:
+      cpu: "250m"
+      memory: "256Mi"
+    limits:
+      cpu: "1000m"
+      memory: "1Gi"
+
+# -----------------------------------------------------------------------------
+# Horizontal Pod Autoscaler (HPA)
 # -----------------------------------------------------------------------------
 autoscaling:
   enabled: true
@@ -210,6 +208,27 @@ autoscaling:
         - type: Percent
           value: 20
           periodSeconds: 60
+
+# -----------------------------------------------------------------------------
+# PodDisruptionBudget (PDB)
+# -----------------------------------------------------------------------------
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# -----------------------------------------------------------------------------
+# Optional Ingress
+# -----------------------------------------------------------------------------
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: systemcircuit.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
 
 resources:
   requests:
@@ -232,8 +251,3 @@ readinessProbe:
     port: 8090
   initialDelaySeconds: 3
   periodSeconds: 5
-
-# Optional default external log platform deep-link hint for the UI explorer
-externalLogLinks:
-  defaultPlatform: "datadog"
-  defaultBaseUrl: "https://app.datadoghq.com"

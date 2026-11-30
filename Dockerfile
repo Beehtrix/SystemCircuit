@@ -9,13 +9,16 @@
 # - Runs as unprivileged user `systemcircuit` (UID/GID 10001).
 # - Default CMD binds to loopback `127.0.0.1:8090`.
 # - In Kubernetes / container orchestrators behind an authenticated ingress or
-#   service mesh, override CMD args with:
-#     ["serve", "--bind", "0.0.0.0:8090", "--allow-non-loopback", "--store", "/data/runs"]
+#   service mesh, override CMD args with a real auth provider (`bearer` or `oidc`), e.g.:
+#     ["serve", "--bind", "0.0.0.0:8090", "--allow-non-loopback", "--auth", "bearer", "--api-keys-file", "/etc/systemcircuit/api-keys/keys.json", "--store", "/data/runs"]
+# - Override `CARGO_FEATURES` at build time (default excludes native `kafka` / librdkafka).
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust release builder
 # -----------------------------------------------------------------------------
 FROM rust:1.89-bookworm AS rust-builder
+
+ARG CARGO_FEATURES="cloud-storage,oidc,nats"
 
 WORKDIR /build
 
@@ -24,8 +27,12 @@ COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
 COPY examples ./examples
 
-# Build release `sc` binary
-RUN cargo build --release --bin sc \
+# Build release `sc` binary (supports empty CARGO_FEATURES="" for minimal offline build)
+RUN if [ -n "${CARGO_FEATURES}" ]; then \
+      cargo build --release --locked --bin sc --features "${CARGO_FEATURES}"; \
+    else \
+      cargo build --release --locked --bin sc; \
+    fi \
     && strip /build/target/release/sc
 
 # -----------------------------------------------------------------------------

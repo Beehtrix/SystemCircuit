@@ -1,0 +1,23 @@
+SystemCircuit has been deployed.
+
+  Release:    {{ .Release.Name }}
+  Namespace:  {{ .Release.Namespace }}
+  Store URI:  {{ include "systemcircuit.storeUri" . }}
+  Events URI: {{ include "systemcircuit.eventBrokerUri" . }}
+  Auth Mode:  {{ .Values.auth.provider }}
+{{- if eq (include "systemcircuit.workerEnabled" .) "true" }}
+  Worker:     enabled (Deployment {{ include "systemcircuit.fullname" . }}-worker, replicas={{ .Values.worker.replicaCount }})
+{{- else }}
+  Worker:     disabled
+{{- end }}
+
+Verify health via port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "systemcircuit.fullname" . }} 8090:{{ .Values.service.port }}
+  curl -sf http://127.0.0.1:8090/v1/health
+{{- if .Values.ingress.enabled }}
+
+Ingress endpoints:
+{{- range .Values.ingress.hosts }}
+  - http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- end }}

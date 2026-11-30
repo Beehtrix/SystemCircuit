@@ -1,0 +1,72 @@
+{{- if eq (include "systemcircuit.workerEnabled" .) "true" -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "systemcircuit.fullname" . }}-worker
+  labels:
+    {{- include "systemcircuit.workerLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.worker.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "systemcircuit.workerSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "systemcircuit.workerLabels" . | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "systemcircuit.serviceAccountName" . }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: worker
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: {{ include "systemcircuit.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "worker"
+            - "--from"
+            - {{ include "systemcircuit.eventBrokerUri" . | quote }}
+            - "--store"
+            - {{ include "systemcircuit.storeUri" . | quote }}
+            - "--tenant"
+            - {{ .Values.worker.tenant | default "local" | quote }}
+            - "--format"
+            - {{ .Values.worker.format | default "auto" | quote }}
+          {{- $envFrom := include "systemcircuit.envFromSecrets" . }}
+          {{- if $envFrom }}
+          envFrom:
+            {{- $envFrom | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .Values.storage.provider "local" }}
+            - name: data
+              mountPath: {{ .Values.server.storePath | default "/data/runs" | quote }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if eq .Values.storage.provider "local" }}
+        - name: data
+          {{- if .Values.storage.local.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "systemcircuit.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- end }}
+{{- end }}
