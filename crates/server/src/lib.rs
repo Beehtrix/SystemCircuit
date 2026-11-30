@@ -11,25 +11,31 @@
 pub mod spi;
 
 pub use spi::{
-    BearerApiKeyAuth, CloudEventV1, EventBrokerConfig, InMemoryJobQueue, JobQueue, LoopbackNoAuth,
-    TenantAuthProvider, TenantContext, TokenBucketRateLimiter, CLOUDEVENTS_SPEC_VERSION_1_0,
-    REGISTERED_EVENT_BROKERS, REGISTERED_STORAGE_BACKENDS,
+    constant_time_eq, BearerApiKeyAuth, CloudEventV1, EventBrokerConfig, HashedBearerApiKeyAuth,
+    InMemoryJobQueue, JobQueue, LoopbackNoAuth, TenantAuthProvider, TenantContext,
+    TokenBucketRateLimiter, CLOUDEVENTS_SPEC_VERSION_1_0, REGISTERED_EVENT_BROKERS,
+    REGISTERED_STORAGE_BACKENDS,
 };
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::header::{
+    HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE,
+};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::{Deserialize, Serialize};
 use systemcircuit_analysis::{
     attribute_trace, compare_runs, critical_path, AttributionReport, PathResult,
@@ -57,6 +63,53 @@ pub const HEADER_IDEMPOTENCY_KEY: &str = "idempotency-key";
 /// Header name for optional client-supplied or server-generated run identifiers.
 pub const HEADER_RUN_ID: &str = "x-systemcircuit-run-id";
 
+/// Authentication mode for the SystemCircuit HTTP v1 server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    /// No authentication; all requests map to the default `"local"` tenant.
+    #[default]
+    None,
+    /// Static Bearer API key authentication backed by SHA-256 hashed keys.
+    Bearer,
+    /// OIDC / JWT authentication (implemented in Phase 4 behind `--features oidc`).
+    Oidc,
+}
+
+impl fmt::Display for AuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Bearer => f.write_str("bearer"),
+            Self::Oidc => f.write_str("oidc"),
+        }
+    }
+}
+
+impl FromStr for AuthMode {
+    type Err = ContractError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "bearer" => Ok(Self::Bearer),
+            "oidc" => Ok(Self::Oidc),
+            other => Err(ContractError::Validation(format!(
+                "unsupported --auth mode '{other}'; expected one of: none, bearer, oidc"
+            ))),
+        }
+    }
+}
+
+/// Per-tenant token-bucket rate limit configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitConfig {
+    /// Steady-state refill rate in requests per second per tenant.
+    pub rps: u64,
+    /// Maximum burst capacity in requests per tenant.
+    pub burst: u64,
+}
+
 /// Runtime configuration for the SystemCircuit HTTP v1 server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -66,6 +119,14 @@ pub struct ServerConfig {
     pub store_root: PathBuf,
     /// Explicit opt-in required to bind to a non-loopback address (defaults to `false`).
     pub allow_non_loopback: bool,
+    /// Authentication mode (defaults to [`AuthMode::None`]).
+    pub auth_mode: AuthMode,
+    /// Path to JSON file containing SHA-256 hashed API keys (required when `auth_mode == AuthMode::Bearer`).
+    pub api_keys_file: Option<PathBuf>,
+    /// Explicit opt-in allowing non-loopback bind with `AuthMode::None` (logs a loud warning).
+    pub insecure_no_auth: bool,
+    /// Optional per-tenant token-bucket rate limit (`None` = unlimited for local/test defaults).
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 impl Default for ServerConfig {
@@ -74,6 +135,10 @@ impl Default for ServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
             store_root: PathBuf::from(DEFAULT_STORE_ROOT),
             allow_non_loopback: false,
+            auth_mode: AuthMode::None,
+            api_keys_file: None,
+            insecure_no_auth: false,
+            rate_limit: None,
         }
     }
 }
@@ -90,11 +155,78 @@ pub fn validate_bind_addr(config: &ServerConfig) -> Result<(), ContractError> {
     Ok(())
 }
 
-/// Starts the HTTP v1 server after enforcing [`validate_bind_addr`] and opening `config.store_root`.
+/// Validates the full [`ServerConfig`], enforcing fail-closed bind, authentication, and
+/// rate-limiting policies before opening storage or binding a socket.
+pub fn validate_server_config(config: &ServerConfig) -> Result<(), ContractError> {
+    validate_bind_addr(config)?;
+
+    if config.allow_non_loopback && config.auth_mode == AuthMode::None {
+        if !config.insecure_no_auth {
+            return Err(ContractError::PermissionDenied(
+                "refusing non-loopback bind with --auth none; configure --auth bearer|oidc or pass --insecure-no-auth explicitly"
+                    .to_owned(),
+            ));
+        }
+        eprintln!(
+            "WARNING: starting SystemCircuit server on '{}' with --allow-non-loopback and --auth none (--insecure-no-auth); all API endpoints are unauthenticated!",
+            config.bind_addr
+        );
+    }
+
+    match config.auth_mode {
+        AuthMode::None => {}
+        AuthMode::Bearer => {
+            if config.api_keys_file.is_none() {
+                return Err(ContractError::Validation(
+                    "--api-keys-file is required when --auth bearer is configured".to_owned(),
+                ));
+            }
+        }
+        AuthMode::Oidc => {
+            return Err(ContractError::Unsupported(
+                "OIDC auth requires Phase 4 (--features oidc)".to_owned(),
+            ));
+        }
+    }
+
+    if let Some(rl) = config.rate_limit {
+        if rl.rps == 0 || rl.burst == 0 {
+            return Err(ContractError::Validation(
+                "rate limit rps and burst must both be >= 1".to_owned(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Starts the HTTP v1 server after enforcing [`validate_server_config`] and opening `config.store_root`.
 pub async fn serve(config: ServerConfig) -> Result<(), ContractError> {
-    validate_bind_addr(&config)?;
+    validate_server_config(&config)?;
     let store = LocalRunStore::create_or_open(&config.store_root)?;
-    let router = build_router(store);
+
+    let auth: Arc<dyn TenantAuthProvider> = match config.auth_mode {
+        AuthMode::None => Arc::new(LoopbackNoAuth),
+        AuthMode::Bearer => {
+            let keys_path = config.api_keys_file.as_deref().ok_or_else(|| {
+                ContractError::Validation(
+                    "--api-keys-file is required when --auth bearer is configured".to_owned(),
+                )
+            })?;
+            Arc::new(HashedBearerApiKeyAuth::from_json_file(keys_path)?)
+        }
+        AuthMode::Oidc => {
+            return Err(ContractError::Unsupported(
+                "OIDC auth requires Phase 4 (--features oidc)".to_owned(),
+            ));
+        }
+    };
+
+    let rate_limiter = config
+        .rate_limit
+        .map(|rl| Arc::new(TokenBucketRateLimiter::new(rl.burst, rl.rps)));
+
+    let router = build_router_with_options(store, auth, rate_limiter);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
@@ -412,11 +544,12 @@ impl IntoResponse for ApiError {
 
 #[derive(Debug, Default)]
 struct JobRegistryInner {
-    jobs: BTreeMap<String, ImportJob>,
-    idempotency: BTreeMap<String, String>,
+    jobs: BTreeMap<(String, String), ImportJob>,
+    idempotency: BTreeMap<(String, String), String>,
 }
 
-/// Thread-safe in-memory registry for asynchronous import jobs and `Idempotency-Key` deduplication.
+/// Thread-safe, tenant-scoped in-memory registry for asynchronous import jobs and
+/// `Idempotency-Key` deduplication.
 #[derive(Debug, Clone, Default)]
 struct JobRegistry {
     inner: Arc<Mutex<JobRegistryInner>>,
@@ -428,68 +561,98 @@ impl JobRegistry {
         self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn lookup_idempotent(&self, key: &str) -> Option<ImportJob> {
+    fn lookup_idempotent(&self, tenant_id: &str, key: &str) -> Option<ImportJob> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let job_id = guard.idempotency.get(key)?;
-        guard.jobs.get(job_id).cloned()
+        let tenant = tenant_id.to_owned();
+        let job_id = guard.idempotency.get(&(tenant.clone(), key.to_owned()))?;
+        guard.jobs.get(&(tenant, job_id.clone())).cloned()
     }
 
-    fn insert_queued(&self, job: ImportJob, idempotency_key: Option<String>) {
+    fn insert_queued(&self, tenant_id: &str, job: ImportJob, idempotency_key: Option<String>) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tenant = tenant_id.to_owned();
         if let Some(key) = idempotency_key {
-            guard.idempotency.insert(key, job.job_id.clone());
+            guard
+                .idempotency
+                .insert((tenant.clone(), key), job.job_id.clone());
         }
-        guard.jobs.insert(job.job_id.clone(), job);
+        guard.jobs.insert((tenant, job.job_id.clone()), job);
     }
 
-    fn mark_succeeded(&self, job_id: &str, trace_ids: Vec<String>) {
+    fn mark_succeeded(&self, tenant_id: &str, job_id: &str, trace_ids: Vec<String>) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(job) = guard.jobs.get_mut(job_id) {
+        if let Some(job) = guard
+            .jobs
+            .get_mut(&(tenant_id.to_owned(), job_id.to_owned()))
+        {
             job.status = ImportJobStatus::Succeeded;
             job.trace_ids = trace_ids;
             job.error = None;
         }
     }
 
-    fn mark_failed(&self, job_id: &str, err: String) {
+    fn mark_failed(&self, tenant_id: &str, job_id: &str, err: String) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(job) = guard.jobs.get_mut(job_id) {
+        if let Some(job) = guard
+            .jobs
+            .get_mut(&(tenant_id.to_owned(), job_id.to_owned()))
+        {
             job.status = ImportJobStatus::Failed;
             job.error = Some(err);
         }
     }
 
-    fn get(&self, job_id: &str) -> Option<ImportJob> {
+    fn get(&self, tenant_id: &str, job_id: &str) -> Option<ImportJob> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.jobs.get(job_id).cloned()
+        guard
+            .jobs
+            .get(&(tenant_id.to_owned(), job_id.to_owned()))
+            .cloned()
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct AppState {
     store: Arc<LocalRunStore>,
     jobs: JobRegistry,
     environment_policy: EnvironmentPolicy,
     ingest_policy: IngestPolicy,
+    auth: Arc<dyn TenantAuthProvider>,
+    rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
 }
 
-/// Builds the HTTP v1 [`Router`] backed by `store`.
+/// Builds the HTTP v1 [`Router`] backed by `store` using [`LoopbackNoAuth`] and no rate limiter.
 pub fn build_router(store: LocalRunStore) -> Router {
+    build_router_with_options(store, Arc::new(LoopbackNoAuth), None)
+}
+
+/// Builds the HTTP v1 [`Router`] backed by `store`, an explicit [`TenantAuthProvider`], and an
+/// optional per-tenant [`TokenBucketRateLimiter`].
+///
+/// `GET /v1/health` remains unauthenticated and unthrottled for liveness/readiness probes.
+/// Every other route enforces authentication (returning `401 Unauthorized` with
+/// `WWW-Authenticate: Bearer`) and optional rate limiting (returning `429 Too Many Requests`
+/// with `Retry-After: 1`) and partitions run storage and job state by `tenant_id`.
+pub fn build_router_with_options(
+    store: LocalRunStore,
+    auth: Arc<dyn TenantAuthProvider>,
+    rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
+) -> Router {
     let ingest_policy = IngestPolicy::default();
     let max_body = ingest_policy.limits.max_payload_bytes.saturating_add(1024);
 
@@ -498,10 +661,11 @@ pub fn build_router(store: LocalRunStore) -> Router {
         jobs: JobRegistry::default(),
         environment_policy: EnvironmentPolicy::default(),
         ingest_policy,
+        auth,
+        rate_limiter,
     };
 
-    Router::new()
-        .route("/v1/health", get(handle_health))
+    let protected = Router::new()
         .route("/v1/runs", get(handle_list_runs))
         .route("/v1/runs/{run_id}/manifest", get(handle_get_manifest))
         .route(
@@ -521,8 +685,99 @@ pub fn build_router(store: LocalRunStore) -> Router {
             post(handle_post_experiment_execute),
         )
         .route("/v1/traces", post(handle_post_otlp_traces))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_and_rate_limit_middleware,
+        ));
+
+    Router::new()
+        .route("/v1/health", get(handle_health))
+        .merge(protected)
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
+}
+
+async fn auth_and_rate_limit_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let auth_header = match req.headers().get(AUTHORIZATION) {
+        Some(value) => match value.to_str() {
+            Ok(text) => Some(text),
+            Err(_) => {
+                return unauthorized_response(
+                    "Authorization header contains invalid UTF-8/ASCII bytes",
+                );
+            }
+        },
+        None => None,
+    };
+
+    let tenant = match state.auth.authenticate(auth_header) {
+        Ok(ctx) => ctx,
+        Err(err) => return unauthorized_response(&err.to_string()),
+    };
+
+    if let Err(err) = validate_safe_id(&tenant.tenant_id) {
+        return unauthorized_response(&format!(
+            "authenticated tenant_id '{}' is invalid: {err}",
+            tenant.tenant_id
+        ));
+    }
+
+    if let Some(ref limiter) = state.rate_limiter {
+        if let Err(err) = limiter.check_and_consume(&tenant.tenant_id, current_unix_secs()) {
+            return match err {
+                ContractError::LimitExceeded(msg) => rate_limited_response(&msg),
+                other => ApiError::from_contract(other).into_response(),
+            };
+        }
+    }
+
+    req.extensions_mut().insert(tenant);
+    next.run(req).await
+}
+
+fn unauthorized_response(message: &str) -> Response {
+    let body = ApiErrorBody {
+        error: message.to_owned(),
+        code: "UNAUTHORIZED".to_owned(),
+    };
+    let mut response = (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    response
+}
+
+fn rate_limited_response(message: &str) -> Response {
+    let body = ApiErrorBody {
+        error: message.to_owned(),
+        code: "RATE_LIMITED".to_owned(),
+    };
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
+fn tenant_store(
+    base_store: &LocalRunStore,
+    tenant_id: &str,
+) -> Result<LocalRunStore, ContractError> {
+    if tenant_id == "local" {
+        return Ok(base_store.clone());
+    }
+    validate_safe_id(tenant_id)?;
+    LocalRunStore::create_or_open(base_store.root().join("tenants").join(tenant_id))
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 async fn handle_health() -> Json<HealthResponse> {
@@ -534,21 +789,26 @@ async fn handle_health() -> Json<HealthResponse> {
 
 async fn handle_list_runs(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
 ) -> Result<Json<ListRunsResponse>, ApiError> {
-    let runs = state.store.list_runs().map_err(ApiError::from_contract)?;
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let runs = store.list_runs().map_err(ApiError::from_contract)?;
     Ok(Json(ListRunsResponse { runs }))
 }
 
 async fn handle_get_manifest(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Result<Json<RunManifest>, ApiError> {
-    let manifest = load_manifest_checked(&state.store, &run_id)?;
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let manifest = load_manifest_checked(&store, &run_id)?;
     Ok(Json(manifest))
 }
 
 async fn handle_get_graph_detail(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     AxumPath((run_id, trace_id)): AxumPath<(String, String)>,
 ) -> Result<Json<GraphDetailResponse>, ApiError> {
     validate_safe_id(&run_id)
@@ -556,7 +816,8 @@ async fn handle_get_graph_detail(
     validate_safe_id(&trace_id)
         .map_err(|err| ApiError::bad_request("INVALID_TRACE_ID", err.to_string()))?;
 
-    let manifest = load_manifest_checked(&state.store, &run_id)?;
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let manifest = load_manifest_checked(&store, &run_id)?;
     let graph_key = format!("graphs/{trace_id}.json");
     if !manifest.artifacts.contains_key(&graph_key) {
         return Err(ApiError::not_found(
@@ -565,15 +826,13 @@ async fn handle_get_graph_detail(
         ));
     }
 
-    let graph: GraphSnapshot = state
-        .store
+    let graph: GraphSnapshot = store
         .read_json_artifact(&run_id, &graph_key)
         .map_err(ApiError::from_contract)?;
 
     let path_key = format!("analysis/{trace_id}.path.json");
     let path_result: PathResult = if manifest.artifacts.contains_key(&path_key) {
-        state
-            .store
+        store
             .read_json_artifact(&run_id, &path_key)
             .map_err(ApiError::from_contract)?
     } else {
@@ -582,8 +841,7 @@ async fn handle_get_graph_detail(
 
     let attr_key = format!("analysis/{trace_id}.attribution.json");
     let attribution: AttributionReport = if manifest.artifacts.contains_key(&attr_key) {
-        state
-            .store
+        store
             .read_json_artifact(&run_id, &attr_key)
             .map_err(ApiError::from_contract)?
     } else {
@@ -599,10 +857,12 @@ async fn handle_get_graph_detail(
 
 async fn handle_post_comparison(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Json(payload): Json<ComparisonApiRequest>,
 ) -> Result<Json<ComparisonReport>, ApiError> {
-    let baseline_snapshots = load_run_snapshots_checked(&state.store, &payload.baseline_run_id)?;
-    let candidate_snapshots = load_run_snapshots_checked(&state.store, &payload.candidate_run_id)?;
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let baseline_snapshots = load_run_snapshots_checked(&store, &payload.baseline_run_id)?;
+    let candidate_snapshots = load_run_snapshots_checked(&store, &payload.candidate_run_id)?;
 
     let report = compare_runs(&baseline_snapshots, &candidate_snapshots, &payload.mapping)
         .map_err(ApiError::from_contract)?;
@@ -611,6 +871,7 @@ async fn handle_post_comparison(
 
 async fn handle_post_simulation(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Json(payload): Json<SimulationApiRequest>,
 ) -> Result<Json<SimulationResult>, ApiError> {
     validate_safe_id(&payload.run_id)
@@ -618,7 +879,8 @@ async fn handle_post_simulation(
     validate_safe_id(&payload.trace_id)
         .map_err(|err| ApiError::bad_request("INVALID_TRACE_ID", err.to_string()))?;
 
-    let manifest = load_manifest_checked(&state.store, &payload.run_id)?;
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let manifest = load_manifest_checked(&store, &payload.run_id)?;
     let graph_key = format!("graphs/{}.json", payload.trace_id);
     if !manifest.artifacts.contains_key(&graph_key) {
         return Err(ApiError::not_found(
@@ -630,8 +892,7 @@ async fn handle_post_simulation(
         ));
     }
 
-    let graph: GraphSnapshot = state
-        .store
+    let graph: GraphSnapshot = store
         .read_json_artifact(&payload.run_id, &graph_key)
         .map_err(ApiError::from_contract)?;
 
@@ -641,6 +902,7 @@ async fn handle_post_simulation(
 
 async fn handle_post_import(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     Query(query): Query<ImportQuery>,
     headers: HeaderMap,
     body: Bytes,
@@ -651,7 +913,7 @@ async fn handle_post_import(
 
     let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
     if let Some(ref key) = idempotency_key {
-        if let Some(existing) = state.jobs.lookup_idempotent(key) {
+        if let Some(existing) = state.jobs.lookup_idempotent(&tenant.tenant_id, key) {
             return Ok((
                 StatusCode::ACCEPTED,
                 Json(ImportAcceptedResponse {
@@ -663,6 +925,7 @@ async fn handle_post_import(
         }
     }
 
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
     let seq = state.jobs.next_sequence();
     let run_id = resolve_or_generate_run_id(&headers, &body, "import", seq)?;
     let job_id = format!("job-{seq:06}");
@@ -674,10 +937,14 @@ async fn handle_post_import(
         trace_ids: Vec::new(),
         error: None,
     };
-    state.jobs.insert_queued(job, idempotency_key);
+    state
+        .jobs
+        .insert_queued(&tenant.tenant_id, job, idempotency_key);
 
     spawn_import_job(
         &state,
+        store,
+        tenant.tenant_id,
         job_id.clone(),
         run_id.clone(),
         format,
@@ -696,6 +963,7 @@ async fn handle_post_import(
 
 async fn handle_post_cloudevents(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     Json(event): Json<CloudEventV1>,
 ) -> Result<(StatusCode, Json<CloudEventAcceptedResponse>), ApiError> {
@@ -709,7 +977,7 @@ async fn handle_post_cloudevents(
 
     let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
     if let Some(ref key) = idempotency_key {
-        if let Some(existing) = state.jobs.lookup_idempotent(key) {
+        if let Some(existing) = state.jobs.lookup_idempotent(&tenant.tenant_id, key) {
             return Ok((
                 StatusCode::ACCEPTED,
                 Json(CloudEventAcceptedResponse {
@@ -722,6 +990,7 @@ async fn handle_post_cloudevents(
         }
     }
 
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
     let seq = state.jobs.next_sequence();
     let run_id = match event.systemcircuitrunid {
         Some(ref explicit_run_id) => explicit_run_id.clone(),
@@ -736,10 +1005,14 @@ async fn handle_post_cloudevents(
         trace_ids: Vec::new(),
         error: None,
     };
-    state.jobs.insert_queued(job, idempotency_key);
+    state
+        .jobs
+        .insert_queued(&tenant.tenant_id, job, idempotency_key);
 
     spawn_import_job(
         &state,
+        store,
+        tenant.tenant_id,
         job_id.clone(),
         run_id.clone(),
         format,
@@ -757,7 +1030,7 @@ async fn handle_post_cloudevents(
     ))
 }
 
-async fn handle_get_plugins() -> Json<PluginsResponse> {
+async fn handle_get_plugins(Extension(_tenant): Extension<TenantContext>) -> Json<PluginsResponse> {
     Json(registered_plugins())
 }
 
@@ -781,12 +1054,13 @@ fn normalize_requested_format(raw: Option<&str>) -> Result<String, ApiError> {
 
 fn spawn_import_job(
     state: &AppState,
+    store: LocalRunStore,
+    tenant_id: String,
     job_id: String,
     run_id: String,
     format: String,
     payload_bytes: Vec<u8>,
 ) {
-    let store = Arc::clone(&state.store);
     let jobs = state.jobs.clone();
     let policy = state.ingest_policy.clone();
 
@@ -797,10 +1071,14 @@ fn spawn_import_job(
         .await;
 
         match result {
-            Ok(Ok(trace_ids)) => jobs.mark_succeeded(&job_id, trace_ids),
-            Ok(Err(err)) => jobs.mark_failed(&job_id, err.to_string()),
+            Ok(Ok(trace_ids)) => jobs.mark_succeeded(&tenant_id, &job_id, trace_ids),
+            Ok(Err(err)) => jobs.mark_failed(&tenant_id, &job_id, err.to_string()),
             Err(join_err) => {
-                jobs.mark_failed(&job_id, format!("import task failed: {join_err}"));
+                jobs.mark_failed(
+                    &tenant_id,
+                    &job_id,
+                    format!("import task failed: {join_err}"),
+                );
             }
         }
     });
@@ -808,6 +1086,7 @@ fn spawn_import_job(
 
 async fn handle_get_job(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     AxumPath(job_id): AxumPath<String>,
 ) -> Result<Json<ImportJob>, ApiError> {
     validate_safe_id(&job_id)
@@ -815,7 +1094,7 @@ async fn handle_get_job(
 
     let job = state
         .jobs
-        .get(&job_id)
+        .get(&tenant.tenant_id, &job_id)
         .ok_or_else(|| ApiError::not_found("JOB_NOT_FOUND", format!("job '{job_id}' not found")))?;
 
     Ok(Json(job))
@@ -823,12 +1102,14 @@ async fn handle_get_job(
 
 async fn handle_get_evidence(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Result<Json<EvidenceResponse>, ApiError> {
     validate_safe_id(&run_id)
         .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
 
-    let manifest_path = state.store.root().join(&run_id).join(MANIFEST_FILENAME);
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let manifest_path = store.root().join(&run_id).join(MANIFEST_FILENAME);
     if !manifest_path.is_file() {
         return Err(ApiError::not_found(
             "RUN_NOT_FOUND",
@@ -836,13 +1117,11 @@ async fn handle_get_evidence(
         ));
     }
 
-    state
-        .store
+    store
         .verify_run_integrity(&run_id)
         .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
 
-    let manifest = state
-        .store
+    let manifest = store
         .read_manifest(&run_id)
         .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
 
@@ -855,6 +1134,7 @@ async fn handle_get_evidence(
 
 async fn handle_post_experiment_plan(
     State(state): State<AppState>,
+    Extension(_tenant): Extension<TenantContext>,
     Query(query): Query<ExperimentQuery>,
     Json(manifest): Json<ExperimentManifest>,
 ) -> Result<Json<ExperimentPlanResponse>, ApiError> {
@@ -879,6 +1159,7 @@ async fn handle_post_experiment_plan(
 
 async fn handle_post_experiment_execute(
     State(state): State<AppState>,
+    Extension(_tenant): Extension<TenantContext>,
     AxumPath(experiment_id): AxumPath<String>,
     Query(query): Query<ExperimentQuery>,
     Json(manifest): Json<ExperimentManifest>,
@@ -913,16 +1194,17 @@ async fn handle_post_experiment_execute(
 
 async fn handle_post_otlp_traces(
     State(state): State<AppState>,
+    Extension(tenant): Extension<TenantContext>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     enforce_payload_limit(&body, state.ingest_policy.limits.max_payload_bytes)?;
 
+    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
     let seq = state.jobs.next_sequence();
     let run_id = resolve_or_generate_run_id(&headers, &body, "otlp", seq)?;
     let content_type = extract_optional_header(&headers, CONTENT_TYPE.as_str())?;
 
-    let store = Arc::clone(&state.store);
     let policy = state.ingest_policy.clone();
     let run_id_for_task = run_id.clone();
 

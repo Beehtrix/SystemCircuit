@@ -27,7 +27,8 @@ use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{AdapterRegistry, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
 pub use systemcircuit_server::PluginsResponse;
 use systemcircuit_server::{
-    registered_plugins, serve as serve_http, validate_bind_addr, ServerConfig,
+    registered_plugins, serve as serve_http, validate_server_config, AuthMode, RateLimitConfig,
+    ServerConfig,
 };
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
@@ -196,6 +197,21 @@ pub enum Commands {
         /// Explicit opt-in required to bind to a non-loopback address.
         #[arg(long, default_value_t = false)]
         allow_non_loopback: bool,
+        /// Authentication mode (`none`, `bearer`, `oidc`). Defaults to `none`.
+        #[arg(long, default_value = "none")]
+        auth: String,
+        /// Path to JSON file mapping SHA-256 API key hashes to tenant contexts (required for `--auth bearer`).
+        #[arg(long)]
+        api_keys_file: Option<PathBuf>,
+        /// Optional per-tenant steady-state rate limit in requests per second.
+        #[arg(long)]
+        rate_limit_rps: Option<u64>,
+        /// Optional per-tenant token-bucket burst capacity (defaults to `--rate-limit-rps` if omitted).
+        #[arg(long)]
+        rate_limit_burst: Option<u64>,
+        /// Explicit opt-in allowing non-loopback bind with `--auth none` (emits a loud warning).
+        #[arg(long, default_value_t = false)]
+        insecure_no_auth: bool,
     },
 }
 
@@ -438,8 +454,27 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             bind,
             store,
             allow_non_loopback,
+            auth,
+            api_keys_file,
+            rate_limit_rps,
+            rate_limit_burst,
+            insecure_no_auth,
         } => {
-            cmd_serve(&bind, &store, allow_non_loopback)?;
+            let bind_addr: SocketAddr = bind.parse().map_err(|err| {
+                ContractError::Validation(format!("invalid --bind socket address '{bind}': {err}"))
+            })?;
+            let auth_mode: AuthMode = auth.parse()?;
+            let rate_limit = resolve_rate_limit(rate_limit_rps, rate_limit_burst)?;
+            let config = ServerConfig {
+                bind_addr,
+                store_root: store,
+                allow_non_loopback,
+                auth_mode,
+                api_keys_file,
+                insecure_no_auth,
+                rate_limit,
+            };
+            cmd_serve_with_config(config)?;
             Ok("{}".to_owned())
         }
     }
@@ -1034,10 +1069,24 @@ fn format_unix_secs_rfc3339(unix_secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
+fn resolve_rate_limit(
+    rps: Option<u64>,
+    burst: Option<u64>,
+) -> Result<Option<RateLimitConfig>, ContractError> {
+    match (rps, burst) {
+        (None, None) => Ok(None),
+        (Some(rps), Some(burst)) => Ok(Some(RateLimitConfig { rps, burst })),
+        (Some(rps), None) => Ok(Some(RateLimitConfig { rps, burst: rps })),
+        (None, Some(_)) => Err(ContractError::Validation(
+            "--rate-limit-burst requires --rate-limit-rps".to_owned(),
+        )),
+    }
+}
+
 /// Starts the localhost-only HTTP v1 API and live OTLP/HTTP receiver server.
 ///
 /// Fails closed with [`ContractError::PermissionDenied`] if `bind` is non-loopback and
-/// `allow_non_loopback` is `false`.
+/// `allow_non_loopback` is `false` (or if `allow_non_loopback` is `true` without auth).
 pub fn cmd_serve(
     bind: &str,
     store_dir: &Path,
@@ -1051,8 +1100,17 @@ pub fn cmd_serve(
         bind_addr,
         store_root: store_dir.to_path_buf(),
         allow_non_loopback,
+        ..ServerConfig::default()
     };
-    validate_bind_addr(&config)?;
+    cmd_serve_with_config(config)
+}
+
+/// Starts the HTTP v1 API and live OTLP/HTTP receiver server with an explicit [`ServerConfig`].
+///
+/// Enforces [`validate_server_config`] (fail-closed bind, auth, and rate-limit checks) before
+/// initializing the Tokio runtime.
+pub fn cmd_serve_with_config(config: ServerConfig) -> Result<(), ContractError> {
+    validate_server_config(&config)?;
 
     let runtime = tokio::runtime::Runtime::new().map_err(|err| {
         ContractError::Validation(format!("failed to initialize Tokio runtime: {err}"))

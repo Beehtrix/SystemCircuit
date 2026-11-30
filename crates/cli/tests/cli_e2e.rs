@@ -1148,3 +1148,68 @@ fn e2e_import_vendor_formats_and_plugins_command() {
         ]
     );
 }
+
+#[test]
+fn serve_fail_closed_auth_and_rate_limit_flags() {
+    let tmp = TempTestDir::new("serve-auth-guard");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+
+    // 1. Non-loopback + --allow-non-loopback + default --auth none (no --insecure-no-auth) -> FAIL CLOSED.
+    let out = run_sc(&[
+        "serve",
+        "--bind",
+        "0.0.0.0:8090",
+        "--allow-non-loopback",
+        "--store",
+        store_str,
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve --bind 0.0.0.0:8090 --allow-non-loopback without auth MUST fail closed"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--auth none") && stderr.contains("--insecure-no-auth"),
+        "stderr must explain fail-closed auth requirement, got: {stderr}"
+    );
+
+    // 2. --auth bearer without --api-keys-file -> FAIL.
+    let out = run_sc(&["serve", "--auth", "bearer", "--store", store_str]);
+    assert!(
+        !out.status.success(),
+        "sc serve --auth bearer without --api-keys-file MUST fail"
+    );
+    assert_eq!(
+        out.stdout,
+        Vec::<u8>::new(),
+        "stdout must be empty on error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--api-keys-file"),
+        "stderr must mention --api-keys-file, got: {stderr}"
+    );
+
+    // 3. --auth oidc -> FAIL (Phase 4).
+    let out = run_sc(&["serve", "--auth", "oidc", "--store", store_str]);
+    assert!(!out.status.success(), "sc serve --auth oidc MUST fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Phase 4"),
+        "stderr must mention Phase 4 for OIDC, got: {stderr}"
+    );
+
+    // 4. --rate-limit-burst without --rate-limit-rps -> FAIL.
+    let out = run_sc(&["serve", "--rate-limit-burst", "10", "--store", store_str]);
+    assert!(
+        !out.status.success(),
+        "sc serve --rate-limit-burst without --rate-limit-rps MUST fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--rate-limit-rps"),
+        "stderr must mention --rate-limit-rps, got: {stderr}"
+    );
+}
