@@ -2,7 +2,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-0.1.0--alpha.0-orange.svg)](Cargo.toml)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-dea584.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-dea584.svg)](Cargo.toml)
 [![Unsafe Code](https://img.shields.io/badge/unsafe__code-forbid-brightgreen.svg)](Cargo.toml)
 
 **SystemCircuit** is an open-source, Rust-first, deterministic causal observability, execution-graph attribution, and performance optimization platform for distributed software — with **zero AI/LLM runtime dependencies** and `#![forbid(unsafe_code)]`.

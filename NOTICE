@@ -5,7 +5,7 @@ This product is licensed under the Apache License, Version 2.0 (the "License").
 You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.
 
 ================================================================================
-Third-Party Direct Dependencies & Attributions (M0 Rust Workspace)
+Third-Party Direct Dependencies & Attributions (Rust, UI, and SDKs)
 ================================================================================
 
 SystemCircuit includes or depends on the following direct third-party open-source
@@ -56,9 +56,31 @@ and transitive dependency license records):
   https://github.com/KokaKiwi/rust-hex
   Copyright (c) KokaKiwi and rust-hex contributors
 
-- jsonschema (0.28.3) — MIT
+- jsonschema (0.28.3, default-features = false) — MIT
   https://github.com/Stranger6667/jsonschema
   Copyright (c) Dmitry Dygalo
+
+- flate2 (1.0) — MIT OR Apache-2.0
+  https://github.com/rust-lang/flate2-rs
+  Copyright (c) Alex Crichton and flate2-rs contributors
+
+- prost (0.13) — Apache-2.0
+  https://github.com/tokio-rs/prost
+  Copyright (c) Dan Burkert and prost contributors
+
+- tower (0.5, dev-dependency) — MIT
+  https://github.com/tower-rs/tower
+  Copyright (c) Tower Contributors
+
+- @xyflow/react (MIT core only), react (MIT), react-dom (MIT) — UI Explorer (`ui/`)
+  https://github.com/xyflow/xyflow
+  https://github.com/facebook/react
+
+- @opentelemetry/api (Apache-2.0) — TypeScript/Node.js SDK (`sdk/node/`)
+  https://github.com/open-telemetry/opentelemetry-js
+
+- io.opentelemetry:opentelemetry-api (Apache-2.0) — Java SDK (`sdk/java/`)
+  https://github.com/open-telemetry/opentelemetry-java
 
 ================================================================================
 Conceptual References (No Code Imported)

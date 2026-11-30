@@ -41,6 +41,12 @@ with operation_span(tracer, "payment.authorize", annotation) as span:
 ## Testing
 
 ```powershell
-$env:PYTHONPATH = "C:\r\SystemCircuit\sdk\python\src"
-python -m unittest discover -s C:\r\SystemCircuit\sdk\python\tests -v
+# From sdk/python/
+$env:PYTHONPATH = "src"
+python -m unittest discover -s tests -v
+```
+
+```bash
+# From sdk/python/
+PYTHONPATH=src python -m unittest discover -s tests -v
 ```

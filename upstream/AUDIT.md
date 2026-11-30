@@ -42,7 +42,7 @@ Integration approaches:
 
 ## 2. Pinned M0 Workspace Crates Audit (`Cargo.toml` / `Cargo.lock`)
 
-Verified directly against `C:\r\SystemCircuit\Cargo.toml`, `C:\r\SystemCircuit\Cargo.lock`, and local Cargo registry crate manifests on 2026-11-29.
+Verified directly against `Cargo.toml`, `Cargo.lock`, and Cargo registry crate manifests on 2026-11-29.
 
 | Crate | Pinned Version (`Cargo.lock`) | Verified License | Repository | Approach | Transitive / Security Notes | AI-Free |
 |---|---|---|---|---|---|---|
@@ -58,7 +58,9 @@ Verified directly against `C:\r\SystemCircuit\Cargo.toml`, `C:\r\SystemCircuit\C
 | `clap` | `4.6.10` | `MIT OR Apache-2.0` | https://github.com/clap-rs/clap | `adopt` | CLI argument parser with `derive` feature; actively maintained. | Yes |
 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | https://github.com/RustCrypto/hashes | `adopt` | RustCrypto SHA-256 for canonical artifact/evidence ledger hashing. | Yes |
 | `hex` | `0.4.3` | `MIT OR Apache-2.0` | https://github.com/KokaKiwi/rust-hex | `adopt` | Minimal hex encoding for SHA-256 digests and trace/span IDs. | Yes |
-| `jsonschema` | `0.28.3` | `MIT` | https://github.com/Stranger6667/jsonschema | `adopt` | **Risk/Optimization**: Default features pull in `reqwest 0.12.28` (HTTP client) for remote `$ref` retrieval. Recommend setting `default-features = false` in R1 (or confining `jsonschema` strictly to `dev-dependencies` / offline retriever) to prevent unintended outbound network calls and shrink the transitive dependency tree. | Yes |
+| `jsonschema` | `0.28.3` | `MIT` | https://github.com/Stranger6667/jsonschema | `adopt` | Configured with `default-features = false` in `Cargo.toml` (confining `jsonschema` to `dev-dependencies` and removing `reqwest` completely from `Cargo.lock`). | Yes |
+| `flate2` | `1.0` | `MIT OR Apache-2.0` | https://github.com/rust-lang/flate2-rs | `adopt` | Streaming bounded gzip decompression in `crates/ingest` (`max_decompress_ratio = 20`) to defeat gzip bombs. | Yes |
+| `prost` | `0.13` | `Apache-2.0` | https://github.com/tokio-rs/prost | `adopt` | Pure-Rust OTLP v1 binary `ExportTraceServiceRequest` decoding in `crates/ingest`. | Yes |
 
 ---
 
@@ -86,8 +88,8 @@ Verified directly against `C:\r\SystemCircuit\Cargo.toml`, `C:\r\SystemCircuit\C
 
 ## 4. Open Risks & Follow-Up Actions
 
-1. **Automated CI License & Vulnerability Gate (R1)**: Add `cargo-deny` (license allowlist + `RUSTSEC` advisory checks) and CycloneDX/SPDX SBOM generation to `.github/workflows/ci.yml`.
-2. **`jsonschema` Transitive HTTP Client**: `jsonschema 0.28.3` currently pulls `reqwest 0.12.28` via default features. Evaluate disabling `default-features` or confining `jsonschema` to `dev-dependencies` so runtime crates remain strictly offline by default.
+1. **Automated CI License & Vulnerability Gate**: **Done** — `deny.toml` (`version = 2`) and `EmbarkStudios/cargo-deny-action@v2` (`check advisories licenses bans sources`) + CycloneDX SBOM generation are active in `.github/workflows/ci.yml`.
+2. **`jsonschema` Transitive HTTP Client**: **Done** — `jsonschema` uses `default-features = false` in `Cargo.toml` and `reqwest` is banned in `deny.toml` (**0** occurrences in `Cargo.lock`).
 3. **AGPLv3 Isolation (`grafana/tempo`, `grafana/k6`)**: Enforce hard process/wire-protocol isolation in `ADR-0006`; require explicit legal review before adding any k6 runner or Tempo query adapter in R3/R4.
 4. **`xyflow` Open-Core Boundary**: Document in `ui/README.md` (R1) that only MIT-licensed `@xyflow/react` packages may be installed; `xyflow Pro` code is prohibited.
 5. **Coz Platform Limitation**: `plasma-umass/coz` does not support native Windows. Any causal profiling or virtual-speedup experiments in SystemCircuit must be implemented cross-platform in Rust (`crates/simulation`, `crates/experiments`) rather than depending on Coz.

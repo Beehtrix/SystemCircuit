@@ -20,7 +20,7 @@ All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md
 
 ### 1. Rust Workspace (Core Engine, CLI, Server, Rust SDK)
 
-Requires Rust `1.80+` (`rustfmt` and `clippy` components installed).
+Requires Rust `1.89+` (`rustfmt` and `clippy` components installed).
 
 ```bash
 cargo fmt --all -- --check
@@ -31,7 +31,7 @@ cargo test --workspace
 Optional supply-chain check (requires `cargo-deny`):
 
 ```bash
-cargo deny check licenses bans sources
+cargo deny check advisories licenses bans sources
 ```
 
 ### 2. C# / .NET SDK & Reference App

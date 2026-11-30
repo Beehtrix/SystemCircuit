@@ -15,7 +15,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Rust release builder
 # -----------------------------------------------------------------------------
-FROM rust:1.83-bookworm AS rust-builder
+FROM rust:1.89-bookworm AS rust-builder
 
 WORKDIR /build
 

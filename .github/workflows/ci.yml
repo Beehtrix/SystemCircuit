@@ -36,7 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          command: check licenses bans sources
+          command: check advisories licenses bans sources
       - name: Generate CycloneDX SBOM
         run: |
           cargo install cargo-cyclonedx --locked
@@ -91,7 +91,7 @@ jobs:
         with:
           node-version: '22'
       - name: Install and test Node SDK
-        run: npm install && npm test
+        run: npm ci && npm test
 
   sdk-python:
     name: Python SDK tests

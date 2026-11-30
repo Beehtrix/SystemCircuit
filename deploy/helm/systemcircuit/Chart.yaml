@@ -10,6 +10,8 @@ keywords:
   - causal-graph
   - critical-path
   - performance
-home: https://github.com/systemcircuit/systemcircuit
+home: https://github.com/Manish0Jha/SystemCircuit
+sources:
+  - https://github.com/Manish0Jha/SystemCircuit
 maintainers:
   - name: SystemCircuit Maintainers
