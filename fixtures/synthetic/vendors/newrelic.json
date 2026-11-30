@@ -1,0 +1,49 @@
+{
+  "spans": [
+    {
+      "trace.id": "nr77b34da6a3ce929d0e0e4736000004",
+      "id": "nr00000000000001",
+      "parent.id": null,
+      "timestamp": 1732896000000,
+      "duration.ms": 110.5,
+      "name": "POST /billing/invoice",
+      "service.name": "billing-api",
+      "attributes": {
+        "systemcircuit.operation.id": "billing.create_invoice",
+        "span.kind": "server",
+        "http.request.method": "POST",
+        "http.response.status_code": 201,
+        "host.name": "nr-billing-01",
+        "authorization": "Bearer nr-secret-api-key"
+      }
+    },
+    {
+      "trace.id": "nr77b34da6a3ce929d0e0e4736000004",
+      "id": "nr00000000000002",
+      "parent.id": "nr00000000000001",
+      "timestamp": 1732896000015,
+      "duration.ms": 62.25,
+      "name": "tax.calculate",
+      "service.name": "tax-engine",
+      "attributes": {
+        "systemcircuit.operation.id": "billing.calculate_tax",
+        "span.kind": "client",
+        "password": "tax-service-password"
+      }
+    },
+    {
+      "trace.id": "nr77b34da6a3ce929d0e0e4736000004",
+      "id": "nr00000000000003",
+      "parent.id": "nr00000000000001",
+      "timestamp": 1732896000080,
+      "duration.ms": 25.0,
+      "name": "ledger.persist",
+      "service.name": "billing-api",
+      "attributes": {
+        "systemcircuit.operation.id": "billing.persist_ledger",
+        "span.kind": "client",
+        "db.system": "mysql"
+      }
+    }
+  ]
+}

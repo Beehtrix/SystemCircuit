@@ -1,0 +1,49 @@
+{
+  "rows": [
+    {
+      "operation_Id": "ku77b34da6a3ce929d0e0e4736000005",
+      "id": "ku00000000000001",
+      "operation_ParentId": "",
+      "timestamp": "2024-11-29T16:00:00.000Z",
+      "duration": 92.4,
+      "name": "POST /shipping/dispatch",
+      "cloud_RoleName": "shipping-orchestrator",
+      "cloud_RoleInstance": "aks-ship-01",
+      "success": true,
+      "customDimensions": {
+        "systemcircuit.operation.id": "shipping.dispatch",
+        "http.request.method": "POST",
+        "http.response.status_code": "200",
+        "authorization": "Bearer azure-ad-secret-token"
+      }
+    },
+    {
+      "operation_Id": "ku77b34da6a3ce929d0e0e4736000005",
+      "id": "ku00000000000002",
+      "operation_ParentId": "ku00000000000001",
+      "timestamp": "2024-11-29T16:00:00.010Z",
+      "duration": "00:00:00.0520000",
+      "name": "carrier.quote",
+      "cloud_RoleName": "carrier-gateway",
+      "success": true,
+      "customDimensions": {
+        "systemcircuit.operation.id": "shipping.carrier_quote",
+        "password": "carrier-api-password"
+      }
+    },
+    {
+      "operation_Id": "ku77b34da6a3ce929d0e0e4736000005",
+      "id": "ku00000000000003",
+      "operation_ParentId": "ku00000000000001",
+      "timestamp": "2024-11-29T16:00:00.068Z",
+      "duration": 18.0,
+      "name": "cosmosdb.upsert",
+      "cloud_RoleName": "shipping-orchestrator",
+      "success": true,
+      "customDimensions": {
+        "systemcircuit.operation.id": "shipping.persist_manifest",
+        "db.system": "cosmosdb"
+      }
+    }
+  ]
+}

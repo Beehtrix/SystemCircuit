@@ -1,0 +1,54 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          { "key": "service.name", "value": { "stringValue": "tempo-checkout" } },
+          { "key": "host.name", "value": { "stringValue": "grafana-pod-01" } },
+          { "key": "api.secret", "value": { "stringValue": "tempo-secret-should-redact" } }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "grafana.tempo.export",
+            "version": "2.6.0"
+          },
+          "spans": [
+            {
+              "traceId": "gf77b34da6a3ce929d0e0e4736000003",
+              "spanId": "gf00000000000001",
+              "parentSpanId": "",
+              "name": "GET /catalog/items",
+              "kind": "SPAN_KIND_SERVER",
+              "startTimeUnixNano": "1732896000000000000",
+              "endTimeUnixNano": "1732896000075000000",
+              "attributes": [
+                { "key": "systemcircuit.operation.id", "value": { "stringValue": "catalog.list" } },
+                { "key": "http.request.method", "value": { "stringValue": "GET" } },
+                { "key": "http.response.status_code", "value": { "intValue": 200 } },
+                { "key": "authorization", "value": { "stringValue": "Bearer grafana-secret-token" } }
+              ],
+              "status": { "code": "STATUS_CODE_OK" }
+            },
+            {
+              "traceId": "gf77b34da6a3ce929d0e0e4736000003",
+              "spanId": "gf00000000000002",
+              "parentSpanId": "gf00000000000001",
+              "name": "catalog.db.fetch",
+              "kind": "SPAN_KIND_CLIENT",
+              "startTimeUnixNano": "1732896000008000000",
+              "endTimeUnixNano": "1732896000060000000",
+              "attributes": [
+                { "key": "systemcircuit.operation.id", "value": { "stringValue": "catalog.db_fetch" } },
+                { "key": "db.system", "value": { "stringValue": "postgresql" } },
+                { "key": "password", "value": { "stringValue": "pg-secret-pw" } }
+              ],
+              "status": { "code": "STATUS_CODE_OK" }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

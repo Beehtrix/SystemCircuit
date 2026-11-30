@@ -28,10 +28,13 @@ use systemcircuit_ingest::otlp_proto::{
     Span as ProtoSpan, Status as ProtoStatus,
 };
 use systemcircuit_server::{
-    build_router, validate_bind_addr, ApiErrorBody, ComparisonApiRequest, EvidenceResponse,
+    build_router, validate_bind_addr, ApiErrorBody, BearerApiKeyAuth, CloudEventAcceptedResponse,
+    CloudEventV1, ComparisonApiRequest, EventBrokerConfig, EvidenceResponse,
     ExperimentExecuteResponse, ExperimentPlanResponse, GraphDetailResponse, HealthResponse,
-    ImportAcceptedResponse, ImportJob, ImportJobStatus, ListRunsResponse, OtlpTraceResponse,
-    ServerConfig, SimulationApiRequest, HEADER_IDEMPOTENCY_KEY, HEADER_RUN_ID,
+    ImportAcceptedResponse, ImportJob, ImportJobStatus, InMemoryJobQueue, JobQueue,
+    ListRunsResponse, LoopbackNoAuth, OtlpTraceResponse, PluginsResponse, ServerConfig,
+    SimulationApiRequest, TenantAuthProvider, TenantContext, TokenBucketRateLimiter,
+    HEADER_IDEMPOTENCY_KEY, HEADER_RUN_ID,
 };
 use systemcircuit_simulation::WARNING_SIMULATION_PATH_SWITCHED;
 use systemcircuit_store::{LocalRunStore, RunManifest};
@@ -869,4 +872,356 @@ async fn live_otlp_traces_receiver_accepts_json_and_gzipped_protobuf_and_caps_gz
     assert_eq!(bomb_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     let err: ApiErrorBody = read_json_body(bomb_resp).await;
     assert_eq!(err.code, "LIMIT_EXCEEDED");
+}
+
+#[test]
+fn event_broker_config_parses_all_cloud_uris_and_rejects_invalid() {
+    assert_eq!(
+        EventBrokerConfig::from_uri("memory://").expect("memory://"),
+        EventBrokerConfig::InMemory
+    );
+
+    assert_eq!(
+        EventBrokerConfig::from_uri(
+            "kafka://b1.internal:9092,b2.internal:9092/traces-in?group_id=sc-workers"
+        )
+        .expect("kafka://"),
+        EventBrokerConfig::Kafka {
+            brokers: vec!["b1.internal:9092".to_owned(), "b2.internal:9092".to_owned()],
+            topic: "traces-in".to_owned(),
+            group_id: "sc-workers".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        EventBrokerConfig::from_uri(
+            "eventhubs://contoso-eh.servicebus.windows.net/telemetry-hub?consumer_group=sc-cg"
+        )
+        .expect("eventhubs://"),
+        EventBrokerConfig::AzureEventHubs {
+            namespace: "contoso-eh.servicebus.windows.net".to_owned(),
+            event_hub: "telemetry-hub".to_owned(),
+            consumer_group: "sc-cg".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        EventBrokerConfig::from_uri(
+            "eventgrid://sc-topic.eastus-1.eventgrid.azure.net/api/events?cloudevents_version=1.0"
+        )
+        .expect("eventgrid://"),
+        EventBrokerConfig::AzureEventGrid {
+            topic_endpoint: "https://sc-topic.eastus-1.eventgrid.azure.net/api/events".to_owned(),
+            cloudevents_version: "1.0".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        EventBrokerConfig::from_uri("sqs://us-west-2/123456789012/sc-ingest-queue")
+            .expect("sqs://"),
+        EventBrokerConfig::AwsSqs {
+            queue_url: "https://sqs.us-west-2.amazonaws.com/123456789012/sc-ingest-queue"
+                .to_owned(),
+            region: "us-west-2".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        EventBrokerConfig::from_uri("pubsub://my-gcp-proj/traces-topic/traces-sub")
+            .expect("pubsub://"),
+        EventBrokerConfig::GcpPubSub {
+            project: "my-gcp-proj".to_owned(),
+            topic: "traces-topic".to_owned(),
+            subscription: "traces-sub".to_owned(),
+        }
+    );
+
+    assert_eq!(
+        EventBrokerConfig::from_uri("nats://nats.internal:4222/TRACES_STREAM").expect("nats://"),
+        EventBrokerConfig::NatsJetStream {
+            url: "nats://nats.internal:4222".to_owned(),
+            stream: "TRACES_STREAM".to_owned(),
+        }
+    );
+
+    for invalid in [
+        "",
+        "no-scheme",
+        "unknown://host/topic",
+        "memory://extra",
+        "kafka://broker:9092",
+        "kafka://broker:9092/../escape",
+        "kafka://broker:0/topic",
+        "eventhubs://ns-only",
+        "eventgrid://topic.azure.net/api?cloudevents_version=0.3",
+        "sqs://us-east-1",
+        "pubsub://project-only",
+        "nats://nats.internal:4222/a/b",
+        "kafka://broker:9092/topic\0nul",
+        "kafka://broker:9092/topic#frag",
+        "kafka://broker:9092/topic\\win",
+    ] {
+        assert!(
+            EventBrokerConfig::from_uri(invalid).is_err(),
+            "expected invalid broker URI '{invalid}' to be rejected"
+        );
+    }
+}
+
+#[test]
+fn tenant_auth_rate_limiter_and_job_queue_spi() {
+    // 1. LoopbackNoAuth
+    let loopback = LoopbackNoAuth;
+    assert_eq!(loopback.provider_name(), "loopback-no-auth");
+    let local_ctx = loopback.authenticate(None).expect("loopback auth");
+    assert_eq!(local_ctx.tenant_id, "local");
+
+    // 2. BearerApiKeyAuth
+    let mut auth = BearerApiKeyAuth::default();
+    assert_eq!(auth.provider_name(), "bearer-api-key");
+    let expected_ctx = TenantContext {
+        tenant_id: "acme-prod".to_owned(),
+        subject: "ci-bot".to_owned(),
+        scopes: vec!["ingest:write".to_owned(), "graphs:read".to_owned()],
+    };
+    auth.insert("sc_live_secret_001", expected_ctx.clone());
+
+    assert_eq!(
+        auth.authenticate(Some("Bearer sc_live_secret_001"))
+            .expect("valid bearer token"),
+        expected_ctx
+    );
+    for bad_header in [
+        None,
+        Some(""),
+        Some("Basic abc"),
+        Some("Bearer "),
+        Some("Bearer wrong"),
+    ] {
+        let err = auth
+            .authenticate(bad_header)
+            .expect_err("invalid auth header must be denied");
+        assert!(
+            matches!(err, ContractError::PermissionDenied(_)),
+            "expected PermissionDenied for {bad_header:?}, got {err:?}"
+        );
+    }
+
+    // 3. TokenBucketRateLimiter (deterministic injected timestamps)
+    let limiter = TokenBucketRateLimiter::new(2, 1);
+    assert_eq!(limiter.max_tokens(), 2);
+    assert_eq!(limiter.refill_per_sec(), 1);
+    assert!(limiter.check_and_consume("acme-prod", 100).is_ok());
+    assert!(limiter.check_and_consume("acme-prod", 100).is_ok());
+    let exceeded_err = limiter
+        .check_and_consume("acme-prod", 100)
+        .expect_err("3rd burst call must be denied");
+    assert!(
+        matches!(exceeded_err, ContractError::LimitExceeded(_)),
+        "expected LimitExceeded, got {exceeded_err:?}"
+    );
+    // Other tenant is isolated
+    assert!(limiter.check_and_consume("other-tenant", 100).is_ok());
+    // Refills 1 token after 1 second
+    assert!(limiter.check_and_consume("acme-prod", 101).is_ok());
+    assert!(matches!(
+        limiter.check_and_consume("acme-prod", 101),
+        Err(ContractError::LimitExceeded(_))
+    ));
+
+    // 4. InMemoryJobQueue
+    let queue = InMemoryJobQueue::new();
+    assert_eq!(queue.backend_name(), "in-memory");
+    let job = ImportJob {
+        job_id: "job-000001".to_owned(),
+        run_id: "run-01".to_owned(),
+        status: ImportJobStatus::Queued,
+        trace_ids: Vec::new(),
+        error: None,
+    };
+    queue.record_job(job.clone()).expect("record job");
+    assert_eq!(
+        queue.get_job("job-000001").expect("get job"),
+        Some(job.clone())
+    );
+    assert_eq!(queue.list_jobs().expect("list jobs"), vec![job]);
+}
+
+async fn poll_job_until_done(app: &axum::Router, job_id: &str) -> ImportJob {
+    for _ in 0..50 {
+        let poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poll.status(), StatusCode::OK);
+        let job: ImportJob = read_json_body(poll).await;
+        if job.status != ImportJobStatus::Queued {
+            return job;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("job '{job_id}' did not complete in time");
+}
+
+#[tokio::test]
+async fn imports_format_datadog_and_cloudevents_kusto_and_plugins_endpoints() {
+    let tmp = TempTestDir::new("m8-endpoints");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let app = build_router(store.clone());
+
+    // 1. GET /v1/plugins
+    let plugins_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/plugins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plugins_resp.status(), StatusCode::OK);
+    let plugins: PluginsResponse = read_json_body(plugins_resp).await;
+    assert_eq!(plugins.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(
+        plugins.telemetry_adapters,
+        vec![
+            "chronicle",
+            "datadog",
+            "elastic",
+            "grafana",
+            "kusto",
+            "newrelic",
+            "otlp",
+            "splunk",
+        ]
+    );
+    assert_eq!(
+        plugins.storage_backends,
+        vec!["file", "s3", "azblob", "gcs", "s3-compatible"]
+    );
+    assert_eq!(
+        plugins.event_brokers,
+        vec![
+            "memory",
+            "kafka",
+            "eventhubs",
+            "eventgrid",
+            "sqs",
+            "pubsub",
+            "nats",
+        ]
+    );
+
+    // 2. POST /v1/imports?format=datadog
+    let dd_bytes = fs::read(workspace_root().join("fixtures/synthetic/vendors/datadog.json"))
+        .expect("read dd");
+    let dd_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/imports?format=datadog")
+                .header("content-type", "application/json")
+                .header(HEADER_RUN_ID, "dd-http-run-01")
+                .body(Body::from(dd_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dd_resp.status(), StatusCode::ACCEPTED);
+    let dd_accepted: ImportAcceptedResponse = read_json_body(dd_resp).await;
+    assert_eq!(dd_accepted.run_id, "dd-http-run-01");
+    let dd_job = poll_job_until_done(&app, &dd_accepted.job_id).await;
+    assert_eq!(
+        dd_job.status,
+        ImportJobStatus::Succeeded,
+        "datadog import failed: {:?}",
+        dd_job.error
+    );
+    assert_eq!(
+        dd_job.trace_ids,
+        vec!["dd77b34da6a3ce929d0e0e4736000001".to_owned()]
+    );
+    assert!(store
+        .verify_run_integrity("dd-http-run-01")
+        .expect("verify dd run"));
+
+    // Unsupported format -> 400 Bad Request
+    let bad_fmt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/imports?format=nonexistent")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+    let err: ApiErrorBody = read_json_body(bad_fmt).await;
+    assert_eq!(err.code, "UNSUPPORTED_FORMAT");
+}
+
+#[tokio::test]
+async fn cloudevents_v1_endpoint_ingests_kusto_and_validates_envelope() {
+    let tmp = TempTestDir::new("m8-cloudevents");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let app = build_router(store.clone());
+
+    // POST /v1/events/cloudevents with Kusto vendor fixture payload
+    let kusto_json: serde_json::Value = serde_json::from_slice(
+        &fs::read(workspace_root().join("fixtures/synthetic/vendors/kusto.json"))
+            .expect("read kusto"),
+    )
+    .expect("parse kusto json");
+    let ce = CloudEventV1 {
+        specversion: "1.0".to_owned(),
+        id: "evt-kusto-001".to_owned(),
+        source: "/subscriptions/sub-1/resourceGroups/rg-obs/providers/Microsoft.Insights/components/ship"
+            .to_owned(),
+        event_type: "io.systemcircuit.telemetry.batch.v1".to_owned(),
+        datacontenttype: Some("application/json".to_owned()),
+        subject: Some("shipping-orchestrator".to_owned()),
+        time: Some("2026-11-30T00:00:00Z".to_owned()),
+        data: kusto_json,
+        systemcircuitformat: Some("kusto".to_owned()),
+        systemcircuitrunid: Some("ce-kusto-run-01".to_owned()),
+        systemcircuittenantid: Some("contoso-prod".to_owned()),
+    };
+    let ce_resp = post_json(&app, "/v1/events/cloudevents", &ce).await;
+    assert_eq!(ce_resp.status(), StatusCode::ACCEPTED);
+    let ce_accepted: CloudEventAcceptedResponse = read_json_body(ce_resp).await;
+    assert_eq!(ce_accepted.event_id, "evt-kusto-001");
+    assert_eq!(ce_accepted.run_id, "ce-kusto-run-01");
+    let ce_job = poll_job_until_done(&app, &ce_accepted.job_id).await;
+    assert_eq!(
+        ce_job.status,
+        ImportJobStatus::Succeeded,
+        "cloudevents kusto import failed: {:?}",
+        ce_job.error
+    );
+    assert_eq!(
+        ce_job.trace_ids,
+        vec!["ku77b34da6a3ce929d0e0e4736000005".to_owned()]
+    );
+    assert!(store
+        .verify_run_integrity("ce-kusto-run-01")
+        .expect("verify kusto run"));
+
+    // Invalid CloudEvents specversion -> 400 Bad Request
+    let mut bad_ce = ce.clone();
+    bad_ce.specversion = "0.3".to_owned();
+    let bad_ce_resp = post_json(&app, "/v1/events/cloudevents", &bad_ce).await;
+    assert_eq!(bad_ce_resp.status(), StatusCode::BAD_REQUEST);
+    let err: ApiErrorBody = read_json_body(bad_ce_resp).await;
+    assert_eq!(err.code, "VALIDATION_ERROR");
 }

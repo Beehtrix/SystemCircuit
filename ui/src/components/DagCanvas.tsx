@@ -12,6 +12,11 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import { formatMs, isBlockingEdge } from "../api";
+import {
+  buildExternalLogUrl,
+  getLogPlatformSpec,
+  type LogPlatformId,
+} from "../logLinks";
 import type {
   EdgeType,
   GraphDetailResponse,
@@ -174,14 +179,20 @@ export interface DagCanvasProps {
   detail: GraphDetailResponse;
   selectedNodeId: string | null;
   onSelectNode: (nodeId: string | null) => void;
+  logPlatform?: LogPlatformId;
+  logBaseUrl?: string;
 }
 
 export function DagCanvas({
   detail,
   selectedNodeId,
   onSelectNode,
+  logPlatform = "datadog",
+  logBaseUrl,
 }: DagCanvasProps) {
   const { graph, critical_path } = detail;
+  const platformSpec = getLogPlatformSpec(logPlatform);
+  const effectiveBaseUrl = logBaseUrl ?? platformSpec.defaultBaseUrl;
 
   const criticalEdgeKeys = useMemo(() => {
     const set = new Set<string>();
@@ -250,6 +261,21 @@ export function DagCanvas({
       (e) => e.source === selectedNode.id || e.target === selectedNode.id
     );
   }, [graph.edges, selectedNode]);
+
+  const traceLogLink = useMemo(
+    () => buildExternalLogUrl(logPlatform, effectiveBaseUrl, graph.trace_id),
+    [logPlatform, effectiveBaseUrl, graph.trace_id]
+  );
+
+  const spanLogLink = useMemo(() => {
+    if (!selectedNode) return null;
+    return buildExternalLogUrl(
+      logPlatform,
+      effectiveBaseUrl,
+      graph.trace_id,
+      selectedNode.span_id
+    );
+  }, [logPlatform, effectiveBaseUrl, graph.trace_id, selectedNode]);
 
   return (
     <div className="dag-layout">
@@ -327,6 +353,22 @@ export function DagCanvas({
                 <dt>Source Ref</dt>
                 <dd className="mono">{critical_path.evidence.source_ref}</dd>
               </dl>
+              <div className="inspector-log-actions">
+                {traceLogLink.url ? (
+                  <a
+                    href={traceLogLink.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn--secondary btn--sm log-link-btn"
+                  >
+                    Open trace in {platformSpec.shortName} ↗
+                  </a>
+                ) : (
+                  <span className="pill pill--warn">
+                    {traceLogLink.error ?? "Invalid external log URL"}
+                  </span>
+                )}
+              </div>
               {critical_path.evidence.limitations.length > 0 && (
                 <div className="limitations-block">
                   <h5>Limitations</h5>
@@ -363,6 +405,32 @@ export function DagCanvas({
                 <dt>Provenance</dt>
                 <dd>{selectedNode.provenance}</dd>
               </dl>
+              <div className="inspector-log-actions">
+                {spanLogLink?.url ? (
+                  <a
+                    href={spanLogLink.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn--secondary btn--sm log-link-btn"
+                  >
+                    Open span in {platformSpec.shortName} ↗
+                  </a>
+                ) : (
+                  <span className="pill pill--warn">
+                    {spanLogLink?.error ?? "Invalid external log URL"}
+                  </span>
+                )}
+                {traceLogLink.url && (
+                  <a
+                    href={traceLogLink.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn--ghost btn--sm log-link-btn"
+                  >
+                    Open trace in {platformSpec.shortName} ↗
+                  </a>
+                )}
+              </div>
             </div>
 
             {selectedTiming && (

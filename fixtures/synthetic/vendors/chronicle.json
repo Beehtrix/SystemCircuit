@@ -1,0 +1,83 @@
+{
+  "events": [
+    {
+      "metadata": {
+        "eventTimestamp": "2024-11-29T16:00:00.000Z",
+        "productName": "CloudArmorWAF",
+        "eventType": "NETWORK_HTTP",
+        "id": "ch00000000000001"
+      },
+      "principal": {
+        "application": "edge-waf",
+        "hostname": "waf-ingress-01"
+      },
+      "additional": {
+        "fields": {
+          "trace_id": "ch77b34da6a3ce929d0e0e4736000007",
+          "parent_span_id": "",
+          "duration_ms": 88.0,
+          "operation_id": "edge.waf_inspect",
+          "http.request.method": "POST",
+          "authorization": "Bearer chronicle-secret-header"
+        }
+      },
+      "securityResult": [
+        {
+          "action": "ALERT",
+          "summary": "Elevated request rate from autonomous system AS64512"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "eventTimestamp": "2024-11-29T16:00:00.015Z",
+        "productName": "PolicyEngine",
+        "eventType": "USER_LOGIN",
+        "id": "ch00000000000002"
+      },
+      "principal": {
+        "application": "session-guard"
+      },
+      "additional": {
+        "fields": {
+          "trace_id": "ch77b34da6a3ce929d0e0e4736000007",
+          "parent_span_id": "ch00000000000001",
+          "duration_ms": 42.5,
+          "operation_id": "auth.policy_evaluate",
+          "password": "chronicle-leaked-password"
+        }
+      },
+      "securityResult": [
+        {
+          "action": "BLOCK",
+          "summary": "Credential stuffing signature matched rule SEC-401"
+        }
+      ]
+    },
+    {
+      "metadata": {
+        "eventTimestamp": "2024-11-29T16:00:00.060Z",
+        "productName": "AuditLogger",
+        "eventType": "STATUS_UPDATE",
+        "id": "ch00000000000003"
+      },
+      "principal": {
+        "application": "secops-audit"
+      },
+      "additional": {
+        "fields": {
+          "trace_id": "ch77b34da6a3ce929d0e0e4736000007",
+          "parent_span_id": "ch00000000000001",
+          "duration_ms": 14.0,
+          "operation_id": "audit.record_decision"
+        }
+      },
+      "securityResult": [
+        {
+          "action": "ALLOW",
+          "summary": "Audit event recorded"
+        }
+      ]
+    }
+  ]
+}

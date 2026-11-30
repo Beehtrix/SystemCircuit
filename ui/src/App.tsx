@@ -14,6 +14,12 @@ import { CompareView } from "./components/CompareView";
 import { DagCanvas } from "./components/DagCanvas";
 import { SimulatePanel } from "./components/SimulatePanel";
 import { WaterfallView } from "./components/WaterfallView";
+import {
+  LOG_PLATFORMS,
+  buildExternalLogUrl,
+  getLogPlatformSpec,
+  type LogPlatformId,
+} from "./logLinks";
 import type {
   GraphDetailResponse,
   GraphSnapshot,
@@ -61,6 +67,25 @@ export function App() {
   );
   const [activeTab, setActiveTab] = useState<ActiveTab>("dag");
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [logPlatform, setLogPlatform] = useState<LogPlatformId>("datadog");
+  const [logBaseUrl, setLogBaseUrl] = useState<string>(
+    () => getLogPlatformSpec("datadog").defaultBaseUrl
+  );
+
+  const activeLogSpec = useMemo(
+    () => getLogPlatformSpec(logPlatform),
+    [logPlatform]
+  );
+
+  const traceLogLink = useMemo(
+    () => buildExternalLogUrl(logPlatform, logBaseUrl, detail.graph.trace_id),
+    [logPlatform, logBaseUrl, detail.graph.trace_id]
+  );
+
+  function handleSelectLogPlatform(nextPlatform: LogPlatformId) {
+    setLogPlatform(nextPlatform);
+    setLogBaseUrl(getLogPlatformSpec(nextPlatform).defaultBaseUrl);
+  }
 
   const combinedWarnings = useMemo(() => {
     const seen = new Set<string>();
@@ -306,6 +331,53 @@ export function App() {
 
       {globalError && <div className="alert alert--error">{globalError}</div>}
 
+      <div
+        className="log-links-bar"
+        aria-label="External Log Platform Correlation"
+      >
+        <label className="log-links-bar__field">
+          <span>External Log Platform</span>
+          <select
+            aria-label="External Log Platform"
+            value={logPlatform}
+            onChange={(e) =>
+              handleSelectLogPlatform(e.target.value as LogPlatformId)
+            }
+          >
+            {LOG_PLATFORMS.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="log-links-bar__field log-links-bar__field--grow">
+          <span>Base URL</span>
+          <input
+            type="url"
+            aria-label="External Log Platform Base URL"
+            className="log-url-input mono"
+            value={logBaseUrl}
+            onChange={(e) => setLogBaseUrl(e.target.value)}
+            placeholder={activeLogSpec.placeholder}
+          />
+        </label>
+        {traceLogLink.url ? (
+          <a
+            href={traceLogLink.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn--secondary btn--sm log-link-btn"
+          >
+            Open trace in {activeLogSpec.shortName} ↗
+          </a>
+        ) : (
+          <span className="pill pill--warn" role="alert">
+            {traceLogLink.error ?? "Invalid external log URL"}
+          </span>
+        )}
+      </div>
+
       <section
         className={`warnings-banner ${
           hasCautionState
@@ -427,6 +499,8 @@ export function App() {
             detail={detail}
             selectedNodeId={selectedNodeId}
             onSelectNode={setSelectedNodeId}
+            logPlatform={logPlatform}
+            logBaseUrl={logBaseUrl}
           />
         )}
         {activeTab === "waterfall" && (

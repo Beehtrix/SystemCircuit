@@ -39,22 +39,20 @@
 | B20 | M7 | SDK Engineer | **DONE** | `crates/sdk` (`OperationAnnotation`, `operation_span`), `sdk/dotnet/SystemCircuit.Sdk` (+ 18 xUnit tests), `schemas/openapi.v1.yaml` |
 | B21 | M7 | Release Engineer | **DONE** | `docs/PUBLIC-DEMO.md`, `docs/SECURITY-AND-LIMITS.md`, CI updated for both .NET solutions |
 
-## Final Full-System Verification Evidence (2026-11-29 — Post Gap-Closure)
+## Final Full-System Verification Evidence (2026-11-29 — M8 Pluggable Multi-Vendor & Multi-Cloud Platform)
 
 - `cargo fmt --all -- --check` — **PASS**
 - `cargo check --workspace --all-targets` — **PASS**
 - `cargo clippy --workspace --all-targets -- -D warnings` — **PASS** (0 warnings)
-- `cargo test --workspace` — **PASS** (**135 passed, 0 failed, 0 ignored**)
+- `cargo test --workspace` — **PASS** (**152 passed, 0 failed, 0 ignored**)
 - `dotnet build examples/synthetic-order-csharp --configuration Release && dotnet test ...` — **PASS** (**6 passed, 0 failed**)
 - `dotnet build sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release && dotnet test ...` — **PASS** (**18 passed, 0 failed**)
-- `cd ui && npm run build` (`tsc --noEmit && vite build`) — **PASS** (React 19 + `@xyflow/react` MIT core, 60 modules, 0 vulnerabilities)
-- **Combined Automated Tests**: **159 passed, 0 failed, 0 skipped/ignored**
-- **Gap Closures Completed & Verified**:
-  - `crates/ingest`: streaming gzip decompression-ratio cap (`max_decompress_ratio = 20`), OTLP v1 binary Protobuf decoder (`prost`), 60-case adversarial fuzz corpus, and `fuzz/` cargo-fuzz targets.
-  - `crates/server` & `schemas/openapi.v1.yaml`: all 12 HTTP v1 routes (`/v1/imports` with `Idempotency-Key`, `/v1/jobs/{id}`, `/v1/evidence/{id}`, `/v1/experiments/plans`, `/v1/experiments/{id}/execute`, live OTLP/HTTP `POST /v1/traces` for JSON/Protobuf/gzip) + R4 concurrent load & retention tests.
-  - `crates/cli`: `sc serve` (localhost-only default) + read-side `verify_run_integrity` tamper checks.
-  - `crates/store`: Windows reserved device-name rejection (`CON`, `NUL`, `AUX`, `COM1`–`COM9`, `LPT1`–`LPT9`) + `delete_run` / `enforce_retention`.
-  - `examples/synthetic-order-*`: `UPDATE_GOLDEN_TRACES=1` gating keeps `fixtures/migration/traces/*.otlp.json` immutable during normal test runs.
-  - Supply chain & CI: `jsonschema` `default-features = false` (0 `reqwest` in `Cargo.lock`), `deny.toml`, `.github/workflows/ci.yml` `supply-chain` (`cargo-deny` + CycloneDX SBOM) and `ui` jobs.
-  - `ui/`: React + TypeScript + `@xyflow/react` (MIT core) SPA with DAG canvas, waterfall, compare, and `SIMULATED` what-if panel.
+- `cd ui && npm run build` (`tsc --noEmit && vite build`) — **PASS** (React 19 + `@xyflow/react` MIT core + 7-vendor deep-links, 61 modules, 0 vulnerabilities)
+- **Combined Automated Tests**: **176 passed, 0 failed, 0 skipped/ignored**
+- **M8 Pluggable Cloud & Multi-Vendor Deliverables**:
+  - `crates/ingest/src/adapters/`: `TelemetryAdapter` SPI + `AdapterRegistry` with built-in adapters for **OTLP, Datadog, Elastic APM, Grafana Tempo, New Relic, Azure Kusto / App Insights, Splunk, and Google Chronicle (UDM)** + 7 synthetic fixtures under `fixtures/synthetic/vendors/`.
+  - `crates/store/src/spi.rs`: Cloud-agnostic `ArtifactStore` & `MetadataIndex` SPI + `StorageBackendConfig::from_uri` (`file://`, `s3://`, `azblob://`, `gcs://`) + hard multi-tenant `TenantScopedStore`.
+  - `crates/server/src/spi.rs` & `lib.rs` & `schemas/openapi.v1.yaml`: Pluggable `EventBrokerConfig` (`memory://`, `kafka://`, `eventhubs://`, `eventgrid://`, `sqs://`, `pubsub://`, `nats://`), CNCF `CloudEventV1` (`POST /v1/events/cloudevents`), `GET /v1/plugins`, `?format=` on `POST /v1/imports` (14 documented HTTP v1 routes), `TenantAuthProvider` (`LoopbackNoAuth`, `BearerApiKeyAuth`), `TokenBucketRateLimiter`, and `JobQueue` SPI.
+  - `crates/cli`: `sc import --format <vendor>` and `sc plugins`.
+  - `ui/` & `deploy/` & `docs/`: 7-vendor safe trace deep-links (`ui/src/logLinks.ts`), 100k RPS OTel Collector config (`deploy/otel-collector/multi-vendor-100k-rps.yaml`), multi-stage `Dockerfile`, Helm chart (`deploy/helm/systemcircuit/` with `/v1/health` probes), and `docs/PLUGINS-AND-CLOUD-SCALE.md`.
 - **Security & Supply Chain**: **0** AI/LLM/neural runtime dependencies, **0** `reqwest` in `Cargo.lock`, **0** copyleft-only crates, **0** `unsafe` blocks (`#![forbid(unsafe_code)]`), `/runs/` git-ignored, localhost-only API default, deny-by-default experiments.

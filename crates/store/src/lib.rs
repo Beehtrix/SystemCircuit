@@ -6,6 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod spi;
+
+pub use spi::{
+    ArtifactStore, InMemoryArtifactStore, InMemoryMetadataIndex, MetadataIndex,
+    StorageBackendConfig, TenantScopedStore,
+};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;

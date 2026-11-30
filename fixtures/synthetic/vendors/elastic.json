@@ -1,0 +1,66 @@
+{
+  "hits": {
+    "hits": [
+      {
+        "_source": {
+          "trace": { "id": "el77b34da6a3ce929d0e0e4736000002" },
+          "transaction": {
+            "id": "el00000000000001",
+            "name": "POST /orders/search",
+            "type": "request",
+            "duration": { "us": 82000 },
+            "outcome": "success"
+          },
+          "service": { "name": "search-api" },
+          "host": { "name": "es-node-01" },
+          "@timestamp": "2024-11-29T16:00:00.000Z",
+          "labels": {
+            "systemcircuit.operation.id": "search.orders",
+            "http.request.method": "POST",
+            "http.response.status_code": 200,
+            "authorization": "Bearer elastic-secret-jwt-999"
+          }
+        }
+      },
+      {
+        "_source": {
+          "trace": { "id": "el77b34da6a3ce929d0e0e4736000002" },
+          "span": {
+            "id": "el00000000000002",
+            "name": "elasticsearch.query",
+            "type": "db",
+            "duration": { "us": 48500 },
+            "outcome": "success"
+          },
+          "parent": { "id": "el00000000000001" },
+          "service": { "name": "search-api" },
+          "@timestamp": "2024-11-29T16:00:00.012Z",
+          "labels": {
+            "systemcircuit.operation.id": "search.index_lookup",
+            "db.system": "elasticsearch",
+            "password": "elastic-admin-password"
+          }
+        }
+      },
+      {
+        "_source": {
+          "trace": { "id": "el77b34da6a3ce929d0e0e4736000002" },
+          "span": {
+            "id": "el00000000000003",
+            "name": "redis.get",
+            "type": "cache",
+            "duration": { "us": 9500 },
+            "outcome": "success"
+          },
+          "parent": { "id": "el00000000000001" },
+          "service": { "name": "search-api" },
+          "@timestamp": "2024-11-29T16:00:00.065Z",
+          "labels": {
+            "systemcircuit.operation.id": "search.cache_hydrate",
+            "db.system": "redis"
+          }
+        }
+      }
+    ]
+  }
+}

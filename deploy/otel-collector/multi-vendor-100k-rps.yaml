@@ -1,0 +1,212 @@
+# SystemCircuit — Production OpenTelemetry Collector Gateway Configuration
+# Target scale: 100,000 RPS ingress (deployed behind trace-ID-aware load-balancing
+# collector tier so all spans for a trace land on the same tail-sampling replica).
+#
+# Fan-out architecture:
+#   - Active exporter: SystemCircuit (`otlphttp/systemcircuit`, protobuf + gzip -> /v1/traces)
+#   - Ready/commented vendor exporters: Datadog, Elastic APM, Grafana Tempo,
+#     Google Chronicle, New Relic, Azure Kusto / Monitor, and Splunk.
+#
+# Security & Privacy:
+#   - PII/secret attributes are scrubbed BEFORE tail sampling and fan-out export.
+#   - All vendor credentials are injected via environment variables (`${env:...}`).
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 127.0.0.1:1777
+  zpages:
+    endpoint: 127.0.0.1:55679
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+        max_recv_msg_size_mib: 16
+        keepalive:
+          server_parameters:
+            max_connection_age: 5m
+            max_connection_age_grace: 30s
+      http:
+        endpoint: 0.0.0.0:4318
+        max_request_body_size: 16777216
+
+processors:
+  # 1. Hard memory backpressure guard for 100k RPS bursts.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+
+  # 2. Deterministic PII and credential scrubber before export to any backend.
+  attributes/pii_scrub:
+    actions:
+      - key: http.request.header.authorization
+        action: delete
+      - key: http.request.header.cookie
+        action: delete
+      - key: http.response.header.set-cookie
+        action: delete
+      - key: user.email
+        action: hash
+      - key: enduser.id
+        action: hash
+      - key: db.statement
+        action: delete
+      - key: credit_card
+        action: delete
+      - key: ssn
+        action: delete
+      - key: api_key
+        action: delete
+      - key: auth.token
+        action: delete
+
+  # 3. Policy-driven tail sampling for 100,000 RPS gateway scale:
+  #    - 100% of error traces
+  #    - 100% of slow traces (> 250ms)
+  #    - 100% of canary / controlled-experiment arms
+  #    - 1% probabilistic baseline for steady-state distribution tracking
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 500000
+    expected_new_traces_per_sec: 100000
+    policies:
+      - name: errors-100-pct
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces-over-250ms
+        type: latency
+        latency:
+          threshold_ms: 250
+      - name: canary-and-experiment-arms
+        type: string_attribute
+        string_attribute:
+          key: systemcircuit.experiment_arm
+          values:
+            - canary
+            - treatment
+            - control
+      - name: canary-deployment-stage
+        type: string_attribute
+        string_attribute:
+          key: deployment.stage
+          values:
+            - canary
+      - name: baseline-1-pct
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 1
+
+  # 4. High-throughput micro-batching before fan-out.
+  batch:
+    send_batch_size: 4096
+    send_batch_max_size: 8192
+    timeout: 500ms
+
+exporters:
+  # ---------------------------------------------------------------------------
+  # Active Primary Causal Engine: SystemCircuit (OTLP/HTTP Protobuf + Gzip)
+  # ---------------------------------------------------------------------------
+  otlphttp/systemcircuit:
+    traces_endpoint: "${env:SYSTEMCIRCUIT_TRACES_ENDPOINT:-http://systemcircuit.systemcircuit.svc.cluster.local:8090/v1/traces}"
+    encoding: proto
+    compression: gzip
+    timeout: 10s
+    headers:
+      Authorization: "Bearer ${env:SYSTEMCIRCUIT_API_TOKEN:-}"
+      X-SystemCircuit-Tenant: "${env:SYSTEMCIRCUIT_TENANT_ID:-default}"
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 120s
+    sending_queue:
+      enabled: true
+      num_consumers: 16
+      queue_size: 8192
+
+  # ---------------------------------------------------------------------------
+  # Optional Multi-Vendor Fan-Out Exporters
+  # Uncomment any vendor exporter below and append it to
+  # `service.pipelines.traces.exporters` to fan out alongside SystemCircuit.
+  # ---------------------------------------------------------------------------
+
+  # 1. Datadog (requires opentelemetry-collector-contrib)
+  # datadog:
+  #   api:
+  #     site: "${env:DD_SITE:-datadoghq.com}"
+  #     key: "${env:DD_API_KEY}"
+  #   traces:
+  #     span_name_as_resource_name: true
+
+  # 2. Elastic APM (OTLP/gRPC)
+  # otlp/elastic:
+  #   endpoint: "${env:ELASTIC_APM_OTLP_ENDPOINT}"
+  #   compression: gzip
+  #   headers:
+  #     Authorization: "Bearer ${env:ELASTIC_APM_SECRET_TOKEN}"
+
+  # 3. Grafana Tempo (OTLP/gRPC)
+  # otlp/grafana_tempo:
+  #   endpoint: "${env:GRAFANA_TEMPO_OTLP_ENDPOINT}"
+  #   compression: gzip
+  #   headers:
+  #     Authorization: "Basic ${env:GRAFANA_TEMPO_BASIC_AUTH}"
+
+  # 4. Google Chronicle / Google Cloud Trace (OTLP/HTTP or googlecloud exporter)
+  # otlphttp/chronicle:
+  #   endpoint: "${env:CHRONICLE_OTLP_ENDPOINT}"
+  #   compression: gzip
+  #   headers:
+  #     Authorization: "Bearer ${env:CHRONICLE_API_TOKEN}"
+
+  # 5. New Relic (OTLP/gRPC)
+  # otlp/newrelic:
+  #   endpoint: "${env:NEW_RELIC_OTLP_ENDPOINT:-otlp.nr-data.net:4317}"
+  #   compression: gzip
+  #   headers:
+  #     api-key: "${env:NEW_RELIC_LICENSE_KEY}"
+
+  # 6. Azure Kusto (ADX) / Azure Monitor
+  # otlphttp/azure_kusto:
+  #   endpoint: "${env:AZURE_KUSTO_OTLP_ENDPOINT}"
+  #   compression: gzip
+  #   headers:
+  #     Authorization: "Bearer ${env:AZURE_MONITOR_BEARER_TOKEN}"
+
+  # 7. Splunk Observability Cloud (OTLP/HTTP)
+  # otlphttp/splunk:
+  #   endpoint: "https://ingest.${env:SPLUNK_REALM:-us1}.signalfx.com/v2/trace/otlp"
+  #   compression: gzip
+  #   headers:
+  #     X-SF-Token: "${env:SPLUNK_ACCESS_TOKEN}"
+
+service:
+  extensions: [health_check, pprof, zpages]
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+    metrics:
+      address: 0.0.0.0:8888
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors:
+        - memory_limiter
+        - attributes/pii_scrub
+        - tail_sampling
+        - batch
+      exporters:
+        - otlphttp/systemcircuit
+        # - datadog
+        # - otlp/elastic
+        # - otlp/grafana_tempo
+        # - otlphttp/chronicle
+        # - otlp/newrelic
+        # - otlphttp/azure_kusto
+        # - otlphttp/splunk

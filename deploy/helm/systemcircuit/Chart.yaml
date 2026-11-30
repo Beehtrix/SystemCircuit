@@ -1,0 +1,15 @@
+apiVersion: v2
+name: systemcircuit
+description: Cloud-agnostic, zero-AI causal observability engine and execution-graph server for SystemCircuit
+type: application
+version: 0.1.0
+appVersion: "0.1.0-alpha.0"
+keywords:
+  - observability
+  - opentelemetry
+  - causal-graph
+  - critical-path
+  - performance
+home: https://github.com/systemcircuit/systemcircuit
+maintainers:
+  - name: SystemCircuit Maintainers

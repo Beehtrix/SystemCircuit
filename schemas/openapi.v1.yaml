@@ -36,6 +36,8 @@ tags:
     description: Cross-version run comparisons and fixed-DAG counterfactual simulations.
   - name: Experiments
     description: Deny-by-default experiment manifest planning and policy-gated execution.
+  - name: Plugins
+    description: Discovery of registered telemetry adapters, storage backends, and event brokers.
 
 paths:
   /v1/health:
@@ -172,12 +174,32 @@ paths:
     post:
       operationId: postImport
       tags: [Ingest]
-      summary: Submit an asynchronous OTLP trace import job
+      summary: Submit an asynchronous telemetry trace import job
       description: |
-        Accepts a bounded OTLP payload (JSON, Protobuf, or gzip-compressed), validates optional
-        `X-SystemCircuit-Run-Id`, deduplicates repeated requests with the same `Idempotency-Key`,
-        spawns an asynchronous ingest/analysis/store task, and returns `202 Accepted`.
+        Accepts a bounded telemetry payload (OTLP JSON/Protobuf, vendor formats such as Datadog,
+        Elastic, Grafana, New Relic, Kusto/App Insights, Splunk, Chronicle, or gzip-compressed),
+        dispatches through the pluggable `AdapterRegistry` using optional `?format=`, validates
+        optional `X-SystemCircuit-Run-Id`, deduplicates repeated requests with the same
+        `Idempotency-Key`, spawns an asynchronous ingest/analysis/store task, and returns
+        `202 Accepted`.
       parameters:
+        - name: format
+          in: query
+          required: false
+          description: Telemetry adapter format identifier (defaults to `auto`).
+          schema:
+            type: string
+            default: auto
+            enum:
+              - auto
+              - otlp
+              - datadog
+              - elastic
+              - grafana
+              - newrelic
+              - kusto
+              - splunk
+              - chronicle
         - name: Idempotency-Key
           in: header
           required: false
@@ -212,6 +234,66 @@ paths:
           $ref: '#/components/responses/ApiError'
         '413':
           $ref: '#/components/responses/ApiError'
+
+  /v1/events/cloudevents:
+    post:
+      operationId: postCloudEvents
+      tags: [Ingest]
+      summary: Ingest a telemetry payload wrapped in a CNCF CloudEvents v1.0 envelope
+      description: |
+        Accepts a CNCF CloudEvents v1.0 JSON envelope (compatible with Azure Event Grid, AWS
+        EventBridge, GCP Eventarc, and Kafka Connect), validates required CloudEvents attributes
+        and safe SystemCircuit extension identifiers, extracts telemetry payload bytes from `data`,
+        dispatches an asynchronous import job using `systemcircuitformat` (default `auto`), and
+        returns `202 Accepted`.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Optional client-supplied key to deduplicate repeated event submissions.
+          schema:
+            type: string
+        - name: X-SystemCircuit-Run-Id
+          in: header
+          required: false
+          description: Optional fallback safe run identifier when `systemcircuitrunid` is omitted.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._-]+$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CloudEventV1'
+          application/cloudevents+json:
+            schema:
+              $ref: '#/components/schemas/CloudEventV1'
+      responses:
+        '202':
+          description: CloudEvent accepted and asynchronous import job queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CloudEventAcceptedResponse'
+        '400':
+          $ref: '#/components/responses/ApiError'
+        '413':
+          $ref: '#/components/responses/ApiError'
+
+  /v1/plugins:
+    get:
+      operationId: listPlugins
+      tags: [Plugins]
+      summary: List registered telemetry adapters, storage backends, and event brokers
+      description: Returns deterministic sorted plugin identifiers registered in this server instance.
+      responses:
+        '200':
+          description: Registered plugin metadata.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PluginsResponse'
 
   /v1/jobs/{job_id}:
     get:
@@ -745,6 +827,76 @@ components:
           type: object
           additionalProperties: false
 
+    CloudEventV1:
+      type: object
+      required: [specversion, id, source, type, data]
+      properties:
+        specversion:
+          type: string
+          enum: ['1.0']
+        id:
+          type: string
+          minLength: 1
+        source:
+          type: string
+          minLength: 1
+        type:
+          type: string
+          minLength: 1
+        datacontenttype:
+          type: [string, 'null']
+        subject:
+          type: [string, 'null']
+        time:
+          type: [string, 'null']
+          format: date-time
+        data:
+          description: Telemetry payload as a JSON object/array or raw string.
+        systemcircuitformat:
+          type: [string, 'null']
+          description: Optional SystemCircuit telemetry format (defaults to `auto`).
+        systemcircuitrunid:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9._-]+$'
+        systemcircuittenantid:
+          type: [string, 'null']
+          pattern: '^[A-Za-z0-9._-]+$'
+
+    CloudEventAcceptedResponse:
+      type: object
+      required: [event_id, job_id, run_id, status]
+      properties:
+        event_id:
+          type: string
+        job_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        run_id:
+          type: string
+          pattern: '^[A-Za-z0-9._-]+$'
+        status:
+          $ref: '#/components/schemas/ImportJobStatus'
+
+    PluginsResponse:
+      type: object
+      required: [schema_version, telemetry_adapters, storage_backends, event_brokers]
+      properties:
+        schema_version:
+          type: string
+          example: 1.0.0
+        telemetry_adapters:
+          type: array
+          items:
+            type: string
+        storage_backends:
+          type: array
+          items:
+            type: string
+        event_brokers:
+          type: array
+          items:
+            type: string
+
     ApiErrorBody:
       type: object
       required: [error, code]
@@ -761,6 +913,7 @@ components:
             - INVALID_JOB_ID
             - INVALID_EXPERIMENT_ID
             - INVALID_HEADER
+            - UNSUPPORTED_FORMAT
             - EXPERIMENT_ID_MISMATCH
             - RUN_NOT_FOUND
             - TRACE_NOT_FOUND

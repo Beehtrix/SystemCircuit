@@ -24,8 +24,11 @@ use systemcircuit_contracts::{
 };
 use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
-use systemcircuit_ingest::{normalize_with_policy, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
-use systemcircuit_server::{serve as serve_http, validate_bind_addr, ServerConfig};
+use systemcircuit_ingest::{AdapterRegistry, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
+pub use systemcircuit_server::PluginsResponse;
+use systemcircuit_server::{
+    registered_plugins, serve as serve_http, validate_bind_addr, ServerConfig,
+};
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
 
@@ -50,13 +53,18 @@ pub enum Commands {
     /// Print CLI and contract schema version metadata as deterministic JSON.
     Version,
 
-    /// Import an OTLP/JSON trace bundle or pre-built GraphSnapshot into the local run store.
+    /// Import a telemetry trace bundle (OTLP, Datadog, Elastic, Grafana, New Relic, Kusto, Splunk,
+    /// Chronicle) or pre-built GraphSnapshot into the local run store.
     Import {
-        /// Path to the OTLP/JSON bundle or GraphSnapshot JSON file.
+        /// Path to the telemetry bundle or GraphSnapshot JSON file.
         bundle: PathBuf,
         /// Safe unique run identifier (`[A-Za-z0-9._-]`).
         #[arg(long)]
         run: String,
+        /// Telemetry adapter format (`auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`,
+        /// `kusto`, `splunk`, `chronicle`).
+        #[arg(long, default_value = "auto")]
+        format: String,
         /// Local run store root directory.
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
         store: PathBuf,
@@ -67,6 +75,9 @@ pub enum Commands {
         #[arg(long)]
         workload_id: Option<String>,
     },
+
+    /// Print registered telemetry adapters, storage backends, and event brokers as deterministic JSON.
+    Plugins,
 
     /// Print the stored GraphSnapshot, critical-path PathResult, and AttributionReport as JSON.
     Graph {
@@ -327,6 +338,7 @@ pub struct ExperimentRunOutput {
 }
 
 /// Executes a parsed [`Cli`] command and returns canonical deterministic JSON for stdout.
+#[allow(clippy::too_many_lines)]
 pub fn execute(cli: Cli) -> Result<String, ContractError> {
     match cli.command {
         Commands::Version => {
@@ -339,17 +351,23 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
         Commands::Import {
             bundle,
             run,
+            format,
             store,
             source_revision,
             workload_id,
         } => {
-            let output = cmd_import(
+            let output = cmd_import_with_format(
                 &bundle,
                 &run,
+                &format,
                 &store,
                 source_revision.as_deref(),
                 workload_id.as_deref(),
             )?;
+            to_canonical_json_string(&output)
+        }
+        Commands::Plugins => {
+            let output = cmd_plugins();
             to_canonical_json_string(&output)
         }
         Commands::Graph { run, trace, store } => {
@@ -438,11 +456,37 @@ where
     execute(cli)
 }
 
-/// Imports an OTLP/JSON bundle or pre-built [`GraphSnapshot`] into `store_dir`,
-/// running critical-path and attribution analysis for every trace.
+/// Returns registered telemetry adapters, storage backends, and event brokers.
+pub fn cmd_plugins() -> PluginsResponse {
+    registered_plugins()
+}
+
+/// Imports an OTLP/JSON bundle or pre-built [`GraphSnapshot`] into `store_dir` using `"auto"`
+/// format detection, running critical-path and attribution analysis for every trace.
 pub fn cmd_import(
     bundle_path: &Path,
     run_id: &str,
+    store_dir: &Path,
+    source_revision: Option<&str>,
+    workload_id: Option<&str>,
+) -> Result<ImportOutput, ContractError> {
+    cmd_import_with_format(
+        bundle_path,
+        run_id,
+        "auto",
+        store_dir,
+        source_revision,
+        workload_id,
+    )
+}
+
+/// Imports a telemetry trace bundle (using the specified `format` or `"auto"`) or pre-built
+/// [`GraphSnapshot`] into `store_dir`, running critical-path and attribution analysis for every
+/// trace.
+pub fn cmd_import_with_format(
+    bundle_path: &Path,
+    run_id: &str,
+    format: &str,
     store_dir: &Path,
     source_revision: Option<&str>,
     workload_id: Option<&str>,
@@ -451,7 +495,7 @@ pub fn cmd_import(
 
     let raw_bytes = read_bounded_bundle(bundle_path, DEFAULT_MAX_PAYLOAD_BYTES)?;
     let (mut snapshots, effective_rev, effective_workload) =
-        parse_and_build_snapshots(&raw_bytes, run_id, source_revision, workload_id)?;
+        parse_and_build_snapshots(&raw_bytes, run_id, format, source_revision, workload_id)?;
 
     if snapshots.is_empty() {
         return Err(ContractError::Validation(
@@ -767,59 +811,66 @@ fn read_bounded_bundle(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Contrac
 fn parse_and_build_snapshots(
     raw_bytes: &[u8],
     run_id: &str,
+    format: &str,
     source_revision: Option<&str>,
     workload_id: Option<&str>,
 ) -> Result<(Vec<GraphSnapshot>, String, String), ContractError> {
-    let value: serde_json::Value = serde_json::from_slice(raw_bytes).map_err(|err| {
-        ContractError::Serialization(format!("failed to parse input JSON bundle: {err}"))
-    })?;
-
-    let obj = value.as_object().ok_or_else(|| {
-        ContractError::Validation("input JSON bundle must be a JSON object".to_owned())
-    })?;
-
-    if obj.contains_key("resourceSpans") {
-        let effective_rev = source_revision.unwrap_or("unknown").to_owned();
-        let effective_workload = workload_id.unwrap_or("unknown").to_owned();
-        let policy = IngestPolicy {
-            run_id: run_id.to_owned(),
-            source_revision: effective_rev.clone(),
-            workload_id: effective_workload.clone(),
-            ..IngestPolicy::default()
-        };
-        let normalized = normalize_with_policy(raw_bytes, &policy)?;
-        let graph_policy = GraphPolicy::from_run(&normalized);
-        let built = build_run_graphs(&normalized, &graph_policy)?;
-        let snapshots = built.into_iter().map(|g| g.snapshot).collect();
-        return Ok((snapshots, effective_rev, effective_workload));
+    let trimmed_format = format.trim();
+    if trimmed_format.is_empty() {
+        return Err(ContractError::Validation(
+            "--format must not be empty".to_owned(),
+        ));
     }
 
-    if obj.contains_key("nodes") && obj.contains_key("edges") && obj.contains_key("trace_id") {
-        let mut snapshot: GraphSnapshot = serde_json::from_slice(raw_bytes).map_err(|err| {
-            ContractError::Serialization(format!("failed to parse GraphSnapshot JSON: {err}"))
-        })?;
-        validate_prebuilt_snapshot(&snapshot)?;
+    if trimmed_format.eq_ignore_ascii_case("auto") {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(raw_bytes) {
+            if let Some(obj) = value.as_object() {
+                if obj.contains_key("nodes")
+                    && obj.contains_key("edges")
+                    && obj.contains_key("trace_id")
+                {
+                    let mut snapshot: GraphSnapshot =
+                        serde_json::from_slice(raw_bytes).map_err(|err| {
+                            ContractError::Serialization(format!(
+                                "failed to parse GraphSnapshot JSON: {err}"
+                            ))
+                        })?;
+                    validate_prebuilt_snapshot(&snapshot)?;
 
-        run_id.clone_into(&mut snapshot.run_id);
-        if let Some(rev) = source_revision {
-            rev.clone_into(&mut snapshot.source_revision);
-        } else if snapshot.source_revision.trim().is_empty() {
-            "unknown".clone_into(&mut snapshot.source_revision);
-        }
-        if let Some(wl) = workload_id {
-            wl.clone_into(&mut snapshot.workload_id);
-        } else if snapshot.workload_id.trim().is_empty() {
-            "unknown".clone_into(&mut snapshot.workload_id);
-        }
+                    run_id.clone_into(&mut snapshot.run_id);
+                    if let Some(rev) = source_revision {
+                        rev.clone_into(&mut snapshot.source_revision);
+                    } else if snapshot.source_revision.trim().is_empty() {
+                        "unknown".clone_into(&mut snapshot.source_revision);
+                    }
+                    if let Some(wl) = workload_id {
+                        wl.clone_into(&mut snapshot.workload_id);
+                    } else if snapshot.workload_id.trim().is_empty() {
+                        "unknown".clone_into(&mut snapshot.workload_id);
+                    }
 
-        let effective_rev = snapshot.source_revision.clone();
-        let effective_workload = snapshot.workload_id.clone();
-        return Ok((vec![snapshot], effective_rev, effective_workload));
+                    let effective_rev = snapshot.source_revision.clone();
+                    let effective_workload = snapshot.workload_id.clone();
+                    return Ok((vec![snapshot], effective_rev, effective_workload));
+                }
+            }
+        }
     }
 
-    Err(ContractError::Validation(
-        "unrecognized bundle format: expected OTLP/JSON ('resourceSpans') or GraphSnapshot ('nodes', 'edges', 'trace_id')".to_owned(),
-    ))
+    let effective_rev = source_revision.unwrap_or("unknown").to_owned();
+    let effective_workload = workload_id.unwrap_or("unknown").to_owned();
+    let policy = IngestPolicy {
+        run_id: run_id.to_owned(),
+        source_revision: effective_rev.clone(),
+        workload_id: effective_workload.clone(),
+        ..IngestPolicy::default()
+    };
+    let registry = AdapterRegistry::default_builtin();
+    let normalized = registry.normalize_with_format(trimmed_format, raw_bytes, &policy)?;
+    let graph_policy = GraphPolicy::from_run(&normalized);
+    let built = build_run_graphs(&normalized, &graph_policy)?;
+    let snapshots = built.into_iter().map(|g| g.snapshot).collect();
+    Ok((snapshots, effective_rev, effective_workload))
 }
 
 fn validate_prebuilt_snapshot(snapshot: &GraphSnapshot) -> Result<(), ContractError> {

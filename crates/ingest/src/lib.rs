@@ -9,12 +9,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adapters;
 mod gzip;
 pub mod normalize;
 mod otlp;
 pub mod otlp_proto;
 pub mod policy;
 
+pub use crate::adapters::{
+    finalize_adapter_spans, prepare_adapter_payload, AdapterRegistry, ChronicleAdapter,
+    DatadogAdapter, ElasticAdapter, GrafanaAdapter, KustoAdapter, NewRelicAdapter, OtlpAdapter,
+    RawAdapterLink, RawAdapterSpan, SplunkAdapter, TelemetryAdapter,
+    WARNING_CHRONICLE_SECURITY_EVENT,
+};
 pub use crate::normalize::{
     normalize, normalize_auto, normalize_protobuf, normalize_with_policy, NormalizedLink,
     NormalizedRun, NormalizedSpan, NormalizedTrace, WARNING_DUPLICATE_SPAN_ID,

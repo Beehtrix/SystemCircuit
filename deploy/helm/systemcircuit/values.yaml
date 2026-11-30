@@ -1,0 +1,239 @@
+# SystemCircuit Helm Chart Values (Cloud-Agnostic, Multi-Tenant, 100k RPS Ready)
+#
+# All cloud storage, event bus, and authentication backends are pluggable via
+# declarative provider blocks. Secrets should be injected via Kubernetes Secrets
+# (`existingSecret`) or workload identity (IRSA / Azure Workload Identity / GCP WI).
+
+replicaCount: 3
+
+image:
+  repository: ghcr.io/systemcircuit/systemcircuit
+  pullPolicy: IfNotPresent
+  tag: "0.1.0-alpha.0"
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+podAnnotations:
+  # Set to "true" once an optional Prometheus /metrics exporter sidecar or endpoint is enabled
+  prometheus.io/scrape: "false"
+  prometheus.io/port: "8090"
+  prometheus.io/path: "/metrics"
+
+# Hardened non-root pod & container security contexts
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 8090
+  targetPort: 8090
+
+# -----------------------------------------------------------------------------
+# SystemCircuit Server Runtime Settings
+# -----------------------------------------------------------------------------
+server:
+  # Pods bind to 0.0.0.0:8090 inside the cluster network behind Ingress/Mesh + Auth.
+  # Local desktop runs remain strictly 127.0.0.1:8090 by default.
+  bind: "0.0.0.0:8090"
+  allowNonLoopback: true
+  storePath: "/data/runs"
+  maxPayloadBytes: 16777216
+  # High-throughput OTLP ingest micro-batching parameters
+  ingest:
+    microBatchMaxSpans: 4096
+    microBatchFlushMs: 250
+    maxInFlightRequests: 2048
+
+# -----------------------------------------------------------------------------
+# Pluggable Object Storage & Metadata Store (`ArtifactStore` / `MetadataIndex`)
+# Supported providers: local | aws_s3 | azure_blob | gcp_gcs | s3_compatible
+# -----------------------------------------------------------------------------
+storage:
+  provider: "local"
+
+  local:
+    persistence:
+      enabled: true
+      storageClass: ""
+      accessMode: ReadWriteOnce
+      size: 50Gi
+
+  aws_s3:
+    bucket: ""
+    region: "us-east-1"
+    prefix: "systemcircuit/runs"
+    kmsKeyArn: ""
+    # Prefer EKS IRSA annotations on serviceAccount; fallback secret optional
+    existingSecret: ""
+
+  azure_blob:
+    storageAccount: ""
+    container: "systemcircuit-runs"
+    prefix: "runs"
+    endpoint: ""
+    # Prefer Azure Workload Identity; fallback connection string secret optional
+    existingSecret: ""
+
+  gcp_gcs:
+    bucket: ""
+    projectId: ""
+    prefix: "systemcircuit/runs"
+    # Prefer GKE Workload Identity; fallback service-account JSON secret optional
+    existingSecret: ""
+
+  s3_compatible:
+    endpoint: "https://minio.storage.svc.cluster.local:9000"
+    bucket: "systemcircuit-runs"
+    region: "us-east-1"
+    forcePathStyle: true
+    existingSecret: ""
+
+# -----------------------------------------------------------------------------
+# Pluggable Event Bus / Job Queue (`JobQueue` & CloudEvents v1.0)
+# Supported providers:
+#   in_memory | kafka | azure_event_hubs | azure_event_grid | aws_sqs | gcp_pubsub | nats
+# -----------------------------------------------------------------------------
+eventBus:
+  provider: "in_memory"
+  cloudEventsSource: "urn:systemcircuit:cluster:default"
+
+  in_memory:
+    channelCapacity: 8192
+
+  kafka:
+    brokers:
+      - "kafka-bootstrap.kafka.svc.cluster.local:9092"
+    topicIngest: "systemcircuit.traces.ingest"
+    topicEvents: "systemcircuit.analysis.events"
+    consumerGroup: "systemcircuit-workers"
+    securityProtocol: "SASL_SSL"
+    saslMechanism: "SCRAM-SHA-512"
+    existingSecret: ""
+
+  azure_event_hubs:
+    namespace: ""
+    eventHubName: "systemcircuit-traces"
+    consumerGroup: "$Default"
+    existingSecret: ""
+
+  azure_event_grid:
+    topicEndpoint: ""
+    existingSecret: ""
+
+  aws_sqs:
+    queueUrl: ""
+    region: "us-east-1"
+    maxNumberOfMessages: 10
+    waitTimeSeconds: 20
+
+  gcp_pubsub:
+    projectId: ""
+    topic: "systemcircuit-traces"
+    subscription: "systemcircuit-workers"
+
+  nats:
+    url: "nats://nats.nats.svc.cluster.local:4222"
+    stream: "SYSTEMCIRCUIT_TRACES"
+    subjectPrefix: "systemcircuit.v1"
+    existingSecret: ""
+
+# -----------------------------------------------------------------------------
+# Pluggable Multi-Tenant Authentication & Rate Limiting
+# Supported providers: loopback_no_auth | bearer_api_key | oidc_jwt
+# -----------------------------------------------------------------------------
+auth:
+  provider: "loopback_no_auth"
+
+  loopback_no_auth:
+    # Safe only for local developer / single-host loopback deployments
+    defaultTenantId: "default"
+
+  bearer_api_key:
+    headerName: "Authorization"
+    tenantHeaderName: "X-SystemCircuit-Tenant"
+    # Kubernetes Secret containing hashed API keys -> tenant bindings
+    existingSecret: "systemcircuit-api-keys"
+
+  oidc_jwt:
+    issuerUrl: ""
+    audience: "systemcircuit-api"
+    jwksCacheTtlSeconds: 300
+    tenantClaim: "tenant_id"
+    requiredScopes:
+      - "systemcircuit:ingest"
+      - "systemcircuit:read"
+
+  rateLimit:
+    enabled: true
+    defaultRequestsPerSecond: 2000
+    defaultBurst: 4000
+    maxSpansPerSecondPerTenant: 50000
+
+# -----------------------------------------------------------------------------
+# Horizontal Pod Autoscaler (HPA) — Tuned for 100,000 RPS Tail-Sampled Gateway
+# -----------------------------------------------------------------------------
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 40
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 20
+          periodSeconds: 60
+
+resources:
+  requests:
+    cpu: "1000m"
+    memory: "1Gi"
+  limits:
+    cpu: "4000m"
+    memory: "4Gi"
+
+livenessProbe:
+  httpGet:
+    path: /v1/health
+    port: 8090
+  initialDelaySeconds: 5
+  periodSeconds: 10
+
+readinessProbe:
+  httpGet:
+    path: /v1/health
+    port: 8090
+  initialDelaySeconds: 3
+  periodSeconds: 5
+
+# Optional default external log platform deep-link hint for the UI explorer
+externalLogLinks:
+  defaultPlatform: "datadog"
+  defaultBaseUrl: "https://app.datadoghq.com"

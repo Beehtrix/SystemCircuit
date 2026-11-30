@@ -8,6 +8,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod spi;
+
+pub use spi::{
+    BearerApiKeyAuth, CloudEventV1, EventBrokerConfig, InMemoryJobQueue, JobQueue, LoopbackNoAuth,
+    TenantAuthProvider, TenantContext, TokenBucketRateLimiter, CLOUDEVENTS_SPEC_VERSION_1_0,
+    REGISTERED_EVENT_BROKERS, REGISTERED_STORAGE_BACKENDS,
+};
+
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -33,7 +41,7 @@ use systemcircuit_contracts::{
 };
 use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
-use systemcircuit_ingest::{normalize_auto, IngestPolicy};
+use systemcircuit_ingest::{normalize_auto, AdapterRegistry, IngestPolicy};
 use systemcircuit_simulation::simulate;
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest, MANIFEST_FILENAME};
 
@@ -179,6 +187,14 @@ pub struct ImportJob {
     pub error: Option<String>,
 }
 
+/// Optional query parameters for `POST /v1/imports`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ImportQuery {
+    /// Telemetry format (`auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`,
+    /// `splunk`, `chronicle`). Defaults to `"auto"`.
+    pub format: Option<String>,
+}
+
 /// Response payload for `POST /v1/imports` (`202 Accepted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportAcceptedResponse {
@@ -188,6 +204,56 @@ pub struct ImportAcceptedResponse {
     pub run_id: String,
     /// Current lifecycle status (`queued`, `succeeded`, or `failed`).
     pub status: ImportJobStatus,
+}
+
+/// Response payload for `POST /v1/events/cloudevents` (`202 Accepted`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudEventAcceptedResponse {
+    /// CloudEvents `id` echoed from the accepted envelope.
+    pub event_id: String,
+    /// Unique job identifier for polling `GET /v1/jobs/{job_id}`.
+    pub job_id: String,
+    /// Target run identifier in the local run store.
+    pub run_id: String,
+    /// Current lifecycle status (`queued`, `succeeded`, or `failed`).
+    pub status: ImportJobStatus,
+}
+
+/// Response payload for `GET /v1/plugins` (and `sc plugins`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginsResponse {
+    /// Contract schema version (currently `"1.0.0"`).
+    pub schema_version: String,
+    /// Registered telemetry adapter format identifiers in deterministic sorted order.
+    pub telemetry_adapters: Vec<String>,
+    /// Registered storage backend schemes.
+    pub storage_backends: Vec<String>,
+    /// Registered event broker schemes.
+    pub event_brokers: Vec<String>,
+}
+
+/// Builds the deterministic [`PluginsResponse`] describing builtin adapters, storage backends,
+/// and event brokers.
+pub fn registered_plugins() -> PluginsResponse {
+    let registry = AdapterRegistry::default_builtin();
+    PluginsResponse {
+        schema_version: SCHEMA_VERSION_V1.to_owned(),
+        telemetry_adapters: registry
+            .list_formats()
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        storage_backends: REGISTERED_STORAGE_BACKENDS
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect(),
+        event_brokers: REGISTERED_EVENT_BROKERS
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect(),
+    }
 }
 
 /// Response payload for `GET /v1/evidence/{run_id}`.
@@ -445,6 +511,8 @@ pub fn build_router(store: LocalRunStore) -> Router {
         .route("/v1/comparisons", post(handle_post_comparison))
         .route("/v1/simulations", post(handle_post_simulation))
         .route("/v1/imports", post(handle_post_import))
+        .route("/v1/events/cloudevents", post(handle_post_cloudevents))
+        .route("/v1/plugins", get(handle_get_plugins))
         .route("/v1/jobs/{job_id}", get(handle_get_job))
         .route("/v1/evidence/{run_id}", get(handle_get_evidence))
         .route("/v1/experiments/plans", post(handle_post_experiment_plan))
@@ -573,10 +641,13 @@ async fn handle_post_simulation(
 
 async fn handle_post_import(
     State(state): State<AppState>,
+    Query(query): Query<ImportQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<ImportAcceptedResponse>), ApiError> {
     enforce_payload_limit(&body, state.ingest_policy.limits.max_payload_bytes)?;
+
+    let format = normalize_requested_format(query.format.as_deref())?;
 
     let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
     if let Some(ref key) = idempotency_key {
@@ -595,7 +666,6 @@ async fn handle_post_import(
     let seq = state.jobs.next_sequence();
     let run_id = resolve_or_generate_run_id(&headers, &body, "import", seq)?;
     let job_id = format!("job-{seq:06}");
-    let content_type = extract_optional_header(&headers, CONTENT_TYPE.as_str())?;
 
     let job = ImportJob {
         job_id: job_id.clone(),
@@ -606,32 +676,13 @@ async fn handle_post_import(
     };
     state.jobs.insert_queued(job, idempotency_key);
 
-    let store = Arc::clone(&state.store);
-    let jobs = state.jobs.clone();
-    let policy = state.ingest_policy.clone();
-    let spawned_job_id = job_id.clone();
-    let spawned_run_id = run_id.clone();
-
-    tokio::spawn(async move {
-        let result = tokio::task::spawn_blocking(move || {
-            ingest_and_store(
-                &store,
-                &policy,
-                &body,
-                content_type.as_deref(),
-                &spawned_run_id,
-            )
-        })
-        .await;
-
-        match result {
-            Ok(Ok(trace_ids)) => jobs.mark_succeeded(&spawned_job_id, trace_ids),
-            Ok(Err(err)) => jobs.mark_failed(&spawned_job_id, err.to_string()),
-            Err(join_err) => {
-                jobs.mark_failed(&spawned_job_id, format!("import task failed: {join_err}"));
-            }
-        }
-    });
+    spawn_import_job(
+        &state,
+        job_id.clone(),
+        run_id.clone(),
+        format,
+        body.to_vec(),
+    );
 
     Ok((
         StatusCode::ACCEPTED,
@@ -641,6 +692,118 @@ async fn handle_post_import(
             status: ImportJobStatus::Queued,
         }),
     ))
+}
+
+async fn handle_post_cloudevents(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(event): Json<CloudEventV1>,
+) -> Result<(StatusCode, Json<CloudEventAcceptedResponse>), ApiError> {
+    event.validate().map_err(ApiError::from_contract)?;
+
+    let format = normalize_requested_format(event.systemcircuitformat.as_deref())?;
+    let payload_bytes = event
+        .extract_payload_bytes()
+        .map_err(ApiError::from_contract)?;
+    enforce_payload_limit(&payload_bytes, state.ingest_policy.limits.max_payload_bytes)?;
+
+    let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
+    if let Some(ref key) = idempotency_key {
+        if let Some(existing) = state.jobs.lookup_idempotent(key) {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(CloudEventAcceptedResponse {
+                    event_id: event.id,
+                    job_id: existing.job_id,
+                    run_id: existing.run_id,
+                    status: existing.status,
+                }),
+            ));
+        }
+    }
+
+    let seq = state.jobs.next_sequence();
+    let run_id = match event.systemcircuitrunid {
+        Some(ref explicit_run_id) => explicit_run_id.clone(),
+        None => resolve_or_generate_run_id(&headers, &payload_bytes, "ce", seq)?,
+    };
+    let job_id = format!("job-{seq:06}");
+
+    let job = ImportJob {
+        job_id: job_id.clone(),
+        run_id: run_id.clone(),
+        status: ImportJobStatus::Queued,
+        trace_ids: Vec::new(),
+        error: None,
+    };
+    state.jobs.insert_queued(job, idempotency_key);
+
+    spawn_import_job(
+        &state,
+        job_id.clone(),
+        run_id.clone(),
+        format,
+        payload_bytes,
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(CloudEventAcceptedResponse {
+            event_id: event.id,
+            job_id,
+            run_id,
+            status: ImportJobStatus::Queued,
+        }),
+    ))
+}
+
+async fn handle_get_plugins() -> Json<PluginsResponse> {
+    Json(registered_plugins())
+}
+
+fn normalize_requested_format(raw: Option<&str>) -> Result<String, ApiError> {
+    let trimmed = raw.map_or("auto", str::trim);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok("auto".to_owned());
+    }
+    let registry = AdapterRegistry::default_builtin();
+    if registry.get(trimmed).is_none() {
+        return Err(ApiError::bad_request(
+            "UNSUPPORTED_FORMAT",
+            format!(
+                "unsupported telemetry format '{trimmed}'; supported formats: auto, {}",
+                registry.list_formats().join(", ")
+            ),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn spawn_import_job(
+    state: &AppState,
+    job_id: String,
+    run_id: String,
+    format: String,
+    payload_bytes: Vec<u8>,
+) {
+    let store = Arc::clone(&state.store);
+    let jobs = state.jobs.clone();
+    let policy = state.ingest_policy.clone();
+
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            ingest_and_store_with_format(&store, &policy, &payload_bytes, &format, &run_id)
+        })
+        .await;
+
+        match result {
+            Ok(Ok(trace_ids)) => jobs.mark_succeeded(&job_id, trace_ids),
+            Ok(Err(err)) => jobs.mark_failed(&job_id, err.to_string()),
+            Err(join_err) => {
+                jobs.mark_failed(&job_id, format!("import task failed: {join_err}"));
+            }
+        }
+    });
 }
 
 async fn handle_get_job(
@@ -847,13 +1010,39 @@ fn ingest_and_store(
     run_id.clone_into(&mut policy.run_id);
 
     let normalized = normalize_auto(raw_bytes, content_type, &policy)?;
-    let graph_policy = GraphPolicy::from_run(&normalized);
-    let built = build_run_graphs(&normalized, &graph_policy)?;
+    persist_normalized_run(store, &normalized, raw_bytes, run_id)
+}
+
+fn ingest_and_store_with_format(
+    store: &LocalRunStore,
+    base_policy: &IngestPolicy,
+    raw_bytes: &[u8],
+    format: &str,
+    run_id: &str,
+) -> Result<Vec<String>, ContractError> {
+    validate_safe_id(run_id)?;
+
+    let mut policy = base_policy.clone();
+    run_id.clone_into(&mut policy.run_id);
+
+    let registry = AdapterRegistry::default_builtin();
+    let normalized = registry.normalize_with_format(format, raw_bytes, &policy)?;
+    persist_normalized_run(store, &normalized, raw_bytes, run_id)
+}
+
+fn persist_normalized_run(
+    store: &LocalRunStore,
+    normalized: &systemcircuit_ingest::NormalizedRun,
+    raw_bytes: &[u8],
+    run_id: &str,
+) -> Result<Vec<String>, ContractError> {
+    let graph_policy = GraphPolicy::from_run(normalized);
+    let built = build_run_graphs(normalized, &graph_policy)?;
 
     let mut snapshots: Vec<GraphSnapshot> = built.into_iter().map(|g| g.snapshot).collect();
     if snapshots.is_empty() {
         return Err(ContractError::Validation(
-            "OTLP payload produced zero traces".to_owned(),
+            "telemetry payload produced zero traces".to_owned(),
         ));
     }
     snapshots.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));

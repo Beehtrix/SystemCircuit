@@ -105,15 +105,15 @@ pub struct NormalizedRun {
 }
 
 /// Internal candidate span paired with its dropped attribute count before deduplication.
-struct SpanCandidate {
-    span: NormalizedSpan,
-    dropped_attributes: usize,
+pub(crate) struct SpanCandidate {
+    pub(crate) span: NormalizedSpan,
+    pub(crate) dropped_attributes: usize,
 }
 
 /// Accumulator for a single trace during ingestion.
 #[derive(Default)]
-struct TraceBucket {
-    candidates: Vec<SpanCandidate>,
+pub(crate) struct TraceBucket {
+    pub(crate) candidates: Vec<SpanCandidate>,
 }
 
 /// Normalizes an offline OTLP/JSON bundle (raw or gzip-compressed) using [`IngestPolicy::default()`].
@@ -225,7 +225,10 @@ fn detect_wire_format(content_type: Option<&str>, decompressed: &[u8]) -> WireFo
     }
 }
 
-fn check_raw_payload_limit(bytes: &[u8], policy: &IngestPolicy) -> Result<(), ContractError> {
+pub(crate) fn check_raw_payload_limit(
+    bytes: &[u8],
+    policy: &IngestPolicy,
+) -> Result<(), ContractError> {
     if bytes.len() > policy.limits.max_payload_bytes {
         return Err(ContractError::LimitExceeded(format!(
             "OTLP payload size {} bytes exceeds max_payload_bytes ({})",
@@ -476,7 +479,10 @@ fn normalize_links(
 }
 
 /// Deduplicates, sorts, and builds warnings for a single trace bucket.
-fn finalize_trace(trace_id: String, mut bucket: TraceBucket) -> (NormalizedTrace, usize) {
+pub(crate) fn finalize_trace(
+    trace_id: String,
+    mut bucket: TraceBucket,
+) -> (NormalizedTrace, usize) {
     // Sort candidates by a complete canonical key before deduplication so the kept
     // canonical occurrence is independent of input order.
     bucket
@@ -587,7 +593,7 @@ fn extract_attributes(
 }
 
 /// Validates a required OTLP trace or span identifier.
-fn validate_required_id(raw: &str, field: &str) -> Result<String, ContractError> {
+pub(crate) fn validate_required_id(raw: &str, field: &str) -> Result<String, ContractError> {
     if raw.is_empty() {
         return Err(ContractError::Validation(format!(
             "missing or empty {field}"
@@ -613,7 +619,9 @@ fn validate_required_id(raw: &str, field: &str) -> Result<String, ContractError>
 }
 
 /// Normalizes an optional `parentSpanId`, treating empty or all-zero IDs as root (`None`).
-fn normalize_optional_parent_id(raw: Option<&str>) -> Result<Option<String>, ContractError> {
+pub(crate) fn normalize_optional_parent_id(
+    raw: Option<&str>,
+) -> Result<Option<String>, ContractError> {
     let Some(value) = raw else {
         return Ok(None);
     };
@@ -635,7 +643,7 @@ fn format_instrumentation_scope(scope: &InstrumentationScope) -> Option<String> 
 }
 
 /// Deterministically sorts warnings by `(code, node_ids, message)`.
-fn sort_warnings(warnings: &mut [GraphWarning]) {
+pub(crate) fn sort_warnings(warnings: &mut [GraphWarning]) {
     warnings.sort_by(|a, b| {
         (&a.code, &a.node_ids, &a.message).cmp(&(&b.code, &b.node_ids, &b.message))
     });

@@ -8,7 +8,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use systemcircuit_cli::{
-    ExperimentPlanOutput, ExperimentRunOutput, GraphOutput, ImportOutput, VersionOutput, ViewOutput,
+    ExperimentPlanOutput, ExperimentRunOutput, GraphOutput, ImportOutput, PluginsResponse,
+    VersionOutput, ViewOutput,
 };
 use systemcircuit_contracts::{
     ComparisonNodeStatus, ComparisonReport, EvidenceClass, ExperimentLimits, ExperimentManifest,
@@ -1046,5 +1047,104 @@ fn tampered_graph_artifact_is_rejected_by_sc_graph() {
     assert!(
         stderr.contains("integrity"),
         "stderr must report integrity failure, got: {stderr}"
+    );
+}
+
+#[test]
+fn e2e_import_vendor_formats_and_plugins_command() {
+    let tmp = TempTestDir::new("vendor-formats-plugins");
+    let store_dir = tmp.path().join("store");
+    let store_str = store_dir.to_str().unwrap();
+
+    // 1. sc import --format datadog
+    let dd_fixture = workspace_root().join("fixtures/synthetic/vendors/datadog.json");
+    let dd_stdout = run_sc_ok(&[
+        "import",
+        "--format",
+        "datadog",
+        dd_fixture.to_str().unwrap(),
+        "--run",
+        "dd-1",
+        "--store",
+        store_str,
+    ]);
+    let dd_imported: ImportOutput =
+        serde_json::from_slice(&dd_stdout).expect("parse datadog ImportOutput");
+    assert_eq!(dd_imported.run_id, "dd-1");
+    assert_eq!(
+        dd_imported.trace_ids,
+        vec!["dd77b34da6a3ce929d0e0e4736000001".to_owned()]
+    );
+
+    let dd_graph_stdout = run_sc_ok(&["graph", "--run", "dd-1", "--store", store_str]);
+    let dd_graph: GraphOutput =
+        serde_json::from_slice(&dd_graph_stdout).expect("parse datadog GraphOutput");
+    assert_eq!(dd_graph.graph.nodes.len(), 3);
+    assert!(dd_graph.critical_path.critical_path_duration_ns > 0);
+
+    // 2. sc import --format kusto
+    let kusto_fixture = workspace_root().join("fixtures/synthetic/vendors/kusto.json");
+    let kusto_stdout = run_sc_ok(&[
+        "import",
+        "--format",
+        "kusto",
+        kusto_fixture.to_str().unwrap(),
+        "--run",
+        "kusto-1",
+        "--store",
+        store_str,
+    ]);
+    let kusto_imported: ImportOutput =
+        serde_json::from_slice(&kusto_stdout).expect("parse kusto ImportOutput");
+    assert_eq!(kusto_imported.run_id, "kusto-1");
+    assert_eq!(
+        kusto_imported.trace_ids,
+        vec!["ku77b34da6a3ce929d0e0e4736000005".to_owned()]
+    );
+
+    let kusto_graph_stdout = run_sc_ok(&["graph", "--run", "kusto-1", "--store", store_str]);
+    let kusto_graph: GraphOutput =
+        serde_json::from_slice(&kusto_graph_stdout).expect("parse kusto GraphOutput");
+    assert_eq!(kusto_graph.graph.nodes.len(), 3);
+    assert!(kusto_graph.critical_path.critical_path_duration_ns > 0);
+
+    // 3. sc plugins
+    let plugins_stdout_1 = run_sc_ok(&["plugins"]);
+    let plugins_stdout_2 = run_sc_ok(&["plugins"]);
+    assert_eq!(
+        plugins_stdout_1, plugins_stdout_2,
+        "sc plugins must be byte-for-byte deterministic"
+    );
+    let plugins: PluginsResponse =
+        serde_json::from_slice(&plugins_stdout_1).expect("parse PluginsResponse");
+    assert_eq!(plugins.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(
+        plugins.telemetry_adapters,
+        vec![
+            "chronicle",
+            "datadog",
+            "elastic",
+            "grafana",
+            "kusto",
+            "newrelic",
+            "otlp",
+            "splunk",
+        ]
+    );
+    assert_eq!(
+        plugins.storage_backends,
+        vec!["file", "s3", "azblob", "gcs", "s3-compatible"]
+    );
+    assert_eq!(
+        plugins.event_brokers,
+        vec![
+            "memory",
+            "kafka",
+            "eventhubs",
+            "eventgrid",
+            "sqs",
+            "pubsub",
+            "nats",
+        ]
     );
 }
