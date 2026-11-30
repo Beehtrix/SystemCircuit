@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "experiment_id": "exp-quickstart-order-ab",
+  "approved": true,
+  "target": "synthetic-order-rust",
+  "action": "ab_benchmark_compare",
+  "limits": {
+    "max_duration_secs": 300,
+    "max_cpu_millicores": 2000,
+    "max_memory_bytes": 536870912,
+    "max_error_rate_bps": 100,
+    "allow_external_writes": false
+  },
+  "expires_at_utc": "2026-12-31T00:00:00Z",
+  "rollback_plan": "Stop candidate process and revert traffic to baseline C# synthetic-order service.",
+  "owner": "platform-perf-team",
+  "environment": "local",
+  "hypothesis": "Candidate Rust order service reduces end-to-end p95 latency by at least 20% with zero behavioral parity regressions.",
+  "provenance": "EXPERIMENTAL",
+  "artifact_hashes": {}
+}
