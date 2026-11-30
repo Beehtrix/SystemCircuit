@@ -1,0 +1,55 @@
+---
+/**
+ * Starlight's default footer (edit link, last updated, pagination) plus a project footer.
+ */
+import Default from '@astrojs/starlight/components/Footer.astro';
+
+const repo = 'https://github.com/Manish0Jha/SystemCircuit';
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const links = [
+	{ text: 'Source on GitHub', href: repo },
+	{ text: 'Report an issue', href: `${repo}/issues` },
+	{ text: 'Security policy', href: `${repo}/blob/main/SECURITY.md` },
+	{ text: 'Contribute', href: `${base}/contribute/overview/` },
+	{ text: 'Project status', href: `${base}/operate/status/` },
+];
+---
+
+<Default><slot /></Default>
+
+<div class="sc-footer">
+	<nav aria-label="Project links">
+		{links.map((l) => <a href={l.href}>{l.text}</a>)}
+	</nav>
+	<p>
+		SystemCircuit is open source under the
+		<a href={`${repo}/blob/main/LICENSE`}>Apache License 2.0</a>. Version 0.1.0-alpha.0.
+	</p>
+</div>
+
+<style>
+	.sc-footer {
+		margin-top: 2.5rem;
+		padding-top: 1.25rem;
+		border-top: 1px solid var(--sl-color-gray-5);
+		font-size: var(--sl-text-sm);
+		color: var(--sl-color-gray-3);
+	}
+	nav {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.5rem 1.5rem;
+		margin-bottom: 0.75rem;
+	}
+	a {
+		color: var(--sl-color-gray-2);
+		text-decoration: none;
+	}
+	a:hover {
+		color: var(--sl-color-accent-high);
+		text-decoration: underline;
+	}
+	p {
+		margin: 0;
+	}
+</style>

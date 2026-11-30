@@ -1,0 +1,131 @@
+---
+title: Use cloud storage
+description: Store runs in Amazon S3, an S3-compatible service, Azure Blob Storage, or Google Cloud Storage instead of a local directory.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+A local run store is one directory on one disk. To run several server replicas, or a server and a separate ingest worker, they need a shared store. This guide points `sc serve` and `sc worker` at an object storage bucket.
+
+<Aside type="caution" title="Verification status">
+The S3, Azure Blob, and GCS backends are verified only against local emulators: LocalStack S3, Azurite, and a fork of fake-gcs-server (`tustvold/fake-gcs-server`). They have not been run against real AWS, Azure, or Google Cloud services. Test with your own account before you depend on them. See [Status](/SystemCircuit/operate/status/).
+</Aside>
+
+## Before you start
+
+You need:
+
+- An `sc` binary built with cloud storage support. The default build is offline and has none. Build with the Cargo feature for your provider (`cloud-aws`, `cloud-azure`, `cloud-gcp`, or `cloud-storage` for all three), use the `sc-linux-x86_64-cloud` release build, or use the image built from the repository's Dockerfile. See [Cargo features](/SystemCircuit/reference/cargo-features/).
+- A bucket or container that already exists, and credentials that can read, write, list, and delete objects in it.
+
+<Aside type="note">
+Only `sc serve` and `sc worker` accept storage URIs. The other commands (`sc import`, `sc graph`, `sc compare`, `sc simulate`, `sc view`, `sc export`, `sc prune`) take a local directory in `--store`. To analyze runs from a cloud store, read them over the HTTP API.
+</Aside>
+
+## Storage URIs
+
+| Provider | URI | Notes |
+| --- | --- | --- |
+| Local directory | `/data/runs` or `file:///data/runs` | Default `.systemcircuit/runs`. |
+| Amazon S3 | `s3://<bucket>[/<prefix>][?region=<region>]` | Region defaults to `us-east-1`. |
+| S3-compatible (MinIO, Ceph RGW, Cloudflare R2, LocalStack) | `s3://<bucket>[/<prefix>]?region=<region>&endpoint=<http(s)://host:port>` | The endpoint must start with `http://` or `https://`. |
+| Azure Blob Storage | `azblob://<account>/<container>[/<prefix>]` | No query parameters. |
+| Google Cloud Storage | `gcs://<bucket>[/<prefix>]` | No query parameters. |
+
+URIs never carry credentials. Query parameters such as `access_key`, `secret_access_key`, `session_token`, `sas`, `sig`, `account_key`, `password`, `token`, or `key` are rejected:
+
+```text
+error: validation error: credential query parameter 'access_key' is forbidden in s3:// URI; supply credentials via environment variables or cloud workload/managed identity
+```
+
+## Steps
+
+<Steps>
+
+1. **Provide credentials through the environment.**
+
+   The cloud clients use each provider's standard credential chain. In Kubernetes, prefer workload identity (EKS IRSA, Azure Workload Identity, GKE Workload Identity) over static keys. For a quick test, environment variables work:
+
+   | Provider | Variables |
+   | --- | --- |
+   | S3 and S3-compatible | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` |
+   | Azure Blob | `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY` |
+   | GCS | `GOOGLE_SERVICE_ACCOUNT` and the other standard `object_store` GCS variables |
+
+   See [Environment variables](/SystemCircuit/reference/environment-variables/).
+
+2. **Start the server with the storage URI.**
+
+   This example uses an S3-compatible service on `127.0.0.1:4566` (for example LocalStack) and a bucket named `systemcircuit-runs`:
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   export AWS_ACCESS_KEY_ID=test
+   export AWS_SECRET_ACCESS_KEY=test
+   export AWS_REGION=us-east-1
+   sc serve \
+     --store "s3://systemcircuit-runs/runs?region=us-east-1&endpoint=http://127.0.0.1:4566" \
+     --auth bearer --api-keys-file ./api-keys.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   $env:AWS_ACCESS_KEY_ID = "test"
+   $env:AWS_SECRET_ACCESS_KEY = "test"
+   $env:AWS_REGION = "us-east-1"
+   sc serve `
+     --store "s3://systemcircuit-runs/runs?region=us-east-1&endpoint=http://127.0.0.1:4566" `
+     --auth bearer --api-keys-file ./api-keys.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   For the real services the URI is shorter, for example `s3://my-runs-bucket/systemcircuit/runs?region=eu-west-1`, `azblob://mystorageacct/systemcircuit-runs/runs`, or `gcs://my-runs-bucket/systemcircuit/runs`. Quote the URI in your shell: `&` and `?` have special meanings.
+
+   Authentication is not required for cloud storage, but a shared store usually means a shared server. See [Secure the server](/SystemCircuit/guides/secure-the-server/).
+
+3. **Send a trace and read it back.**
+
+   ```bash
+   curl -s -X POST http://127.0.0.1:8090/v1/traces \
+     -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+     -H "x-systemcircuit-run-id: cloud-smoke-test" \
+     --data-binary @fixtures/migration/traces/rust-order-gold.otlp.json
+   curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8090/v1/runs
+   ```
+
+   The run should appear in the list, and objects should appear in the bucket under the prefix. Every read re-checks the SHA-256 digests, exactly as with a local store.
+
+4. **Point every other replica and the worker at the same URI.**
+
+   All `sc serve` replicas and any `sc worker` that share data must use the same `--store` value. See [Ingest from a message bus](/SystemCircuit/guides/worker-and-event-buses/).
+
+</Steps>
+
+## Expected result
+
+`sc serve` starts without errors, runs posted to it are listed by `GET /v1/runs`, and the bucket contains the run artifacts.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `cloud object storage is disabled; recompile with Cargo feature 'cloud-aws', 'cloud-azure', 'cloud-gcp', or 'cloud-storage'` | The binary was built without cloud storage. Rebuild with one of those features, or use a cloud build. |
+| `credential query parameter '<name>' is forbidden in <scheme>:// URI` | Move the credential into environment variables or workload identity. |
+| `unsupported query parameter '<name>' in s3:// URI` | `s3://` accepts only `region` and `endpoint`. |
+| `azblob:// URI must specify both account and container` | Use `azblob://<account>/<container>[/<prefix>]`. |
+| `unsupported storage backend URI scheme '<scheme>'` | Supported schemes are `file`, `s3`, `azblob`, and `gcs`. |
+| `s3:// endpoint must start with http:// or https://` | Include the scheme in `endpoint=`. |
+| You want to test GCS against an emulator | `STORAGE_EMULATOR_HOST` is read only by the project's integration tests, not by `sc serve`. Test S3-compatible storage locally instead, or use a real GCS bucket. |
+| Access denied errors at runtime | The identity lacks permission to list, read, write, or delete objects in the bucket or prefix. |
+
+## Next
+
+- [Ingest from a message bus](/SystemCircuit/guides/worker-and-event-buses/)
+- [Deploy on Kubernetes](/SystemCircuit/guides/kubernetes-helm/)
+- [Storage URIs reference](/SystemCircuit/reference/storage-uris/)

@@ -1,0 +1,175 @@
+/*
+ * SystemCircuit site theme.
+ *
+ * Visual idea: a printed circuit board. Solder-mask green surfaces, copper traces, tinned
+ * (grey) pads, and silkscreen-white type. Copper is reserved for the one thing the product is
+ * about: the critical path. Use it sparingly everywhere else.
+ */
+
+:root {
+	--sc-mask: #0d3b2e;        /* solder mask */
+	--sc-mask-deep: #072419;   /* board edge / deepest surface */
+	--sc-mask-raised: #134a3a; /* raised copper pour under mask */
+	--sc-copper: #d08a43;      /* exposed copper: the critical path */
+	--sc-copper-lit: #f4ab5f;  /* copper under current */
+	--sc-tin: #9fb0a7;         /* tinned pads: everything off the critical path */
+	--sc-silk: #eef2ec;        /* silkscreen legend */
+
+	--sl-font: 'Archivo Variable', ui-sans-serif, system-ui, sans-serif;
+	--sl-content-width: 46rem;
+}
+
+/* Dark theme: the board itself. */
+:root,
+:root[data-theme='dark'] {
+	--sl-color-accent-low: #2a2114;
+	--sl-color-accent: var(--sc-copper);
+	--sl-color-accent-high: #f7cf9f;
+	--sl-color-white: var(--sc-silk);
+	--sl-color-gray-1: #dbe4de;
+	--sl-color-gray-2: #b5c3bb;
+	--sl-color-gray-3: #87988f;
+	--sl-color-gray-4: #4f6259;
+	--sl-color-gray-5: #24392f;
+	--sl-color-gray-6: #11291f;
+	--sl-color-black: var(--sc-mask-deep);
+}
+
+/* Light theme: silkscreen-white paper with mask-green ink; copper darkened for contrast. */
+:root[data-theme='light'] {
+	--sl-color-accent-low: #f6e3cf;
+	--sl-color-accent: #96561a;
+	--sl-color-accent-high: #4f2b08;
+	--sl-color-white: #08231a;
+	--sl-color-gray-1: #183a2e;
+	--sl-color-gray-2: #2f5446;
+	--sl-color-gray-3: #557567;
+	--sl-color-gray-4: #8ba497;
+	--sl-color-gray-5: #c9d6cf;
+	--sl-color-gray-6: #e8efeb;
+	--sl-color-gray-7: #f3f7f4;
+	--sl-color-black: #fbfdfb;
+}
+
+/* Headings: slightly expanded width, tight tracking, weight carries hierarchy. */
+.sl-markdown-content :is(h1, h2, h3),
+h1#_top {
+	font-variation-settings: 'wdth' 112;
+	letter-spacing: -0.015em;
+}
+.sl-markdown-content h2 {
+	font-weight: 650;
+}
+
+/* Tables read like a component BOM: quiet rules, numeric columns aligned. */
+.sl-markdown-content table {
+	font-variant-numeric: tabular-nums;
+}
+
+/* Visible keyboard focus everywhere, in copper. */
+:focus-visible {
+	outline: 2px solid var(--sl-color-accent);
+	outline-offset: 2px;
+}
+
+/* ---------- Landing page ---------- */
+
+.sc-section {
+	margin-block: 4.5rem 0;
+}
+.sc-section > h2 {
+	font-size: clamp(1.6rem, 1.2rem + 1.6vw, 2.3rem);
+	line-height: 1.1;
+	max-width: 22ch;
+	margin-bottom: 0.75rem;
+}
+.sc-lede {
+	font-size: 1.125rem;
+	line-height: 1.6;
+	max-width: 62ch;
+	color: var(--sl-color-gray-2);
+}
+
+/* The span table on the landing page: critical rows carry a copper rule. */
+.sc-spans {
+	display: block;
+	overflow-x: auto;
+}
+.sc-spans td,
+.sc-spans th {
+	padding: 0.55rem 0.9rem;
+}
+.sc-spans tr.is-critical td:first-child {
+	box-shadow: inset 3px 0 0 var(--sl-color-accent);
+}
+.sc-spans .num {
+	text-align: end;
+	font-variant-numeric: tabular-nums;
+}
+.sc-spans tfoot td {
+	font-weight: 650;
+}
+
+/* Capability list: a terminal-adjacent two-column list, not cards. */
+.sc-capabilities {
+	display: grid;
+	gap: 0;
+	margin-top: 1.5rem;
+	border-top: 1px solid var(--sl-color-gray-5);
+}
+.sc-capability {
+	display: grid;
+	grid-template-columns: minmax(0, 15rem) minmax(0, 1fr);
+	gap: 0.5rem 2rem;
+	padding-block: 1.1rem;
+	border-bottom: 1px solid var(--sl-color-gray-5);
+}
+.sc-capability h3 {
+	margin: 0;
+	font-size: 1.05rem;
+}
+.sc-capability p {
+	margin: 0 0 0.5rem;
+	color: var(--sl-color-gray-2);
+}
+.sc-capability code.sc-cmd {
+	display: inline-block;
+	font-size: 0.85rem;
+	padding: 0.2rem 0.5rem;
+	border-radius: 4px;
+	background: var(--sl-color-gray-6);
+	color: var(--sl-color-gray-1);
+}
+@media (max-width: 50rem) {
+	.sc-capability {
+		grid-template-columns: 1fr;
+	}
+}
+
+/* Verification levels: tin, copper outline, copper fill — the same vocabulary as the hero. */
+.sc-levels {
+	list-style: none;
+	padding: 0;
+	display: grid;
+	gap: 1rem;
+}
+.sc-levels li {
+	display: grid;
+	grid-template-columns: 1.25rem 1fr;
+	gap: 0.75rem;
+	align-items: start;
+}
+.sc-dot {
+	width: 0.9rem;
+	height: 0.9rem;
+	margin-top: 0.35rem;
+	border-radius: 50%;
+	border: 2px solid var(--sl-color-accent);
+}
+.sc-dot.full {
+	background: var(--sl-color-accent);
+}
+.sc-dot.none {
+	border-color: var(--sl-color-gray-4);
+	border-style: dashed;
+}

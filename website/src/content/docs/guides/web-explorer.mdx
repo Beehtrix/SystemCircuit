@@ -1,0 +1,153 @@
+---
+title: Explore a trace in the browser
+description: Open a stored run as a self-contained HTML report with sc view, or browse runs interactively in the React explorer under ui/.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+SystemCircuit has two ways to look at a run in a browser:
+
+| | `sc view` HTML report | React explorer (`ui/`) |
+| --- | --- | --- |
+| What it is | One HTML file with inline SVG, no scripts from a CDN, works offline | A Vite + React app with an interactive graph, waterfall, compare view, and simulation panel |
+| Needs | Only `sc` | Node.js 20 or later and a clone of the repository |
+| Best for | Attaching evidence to a pull request, ticket, or incident report | Clicking through nodes, trying what-if changes, jumping to vendor logs |
+
+## Before you start
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- At least one imported run. The examples use `worked-example` and the two order runs from the [Quickstart](/SystemCircuit/start/quickstart/).
+
+## Option 1: Generate a standalone HTML report
+
+<Steps>
+
+1. **Generate the file.**
+
+   ```bash
+   sc view --run worked-example --out ./worked-example.html
+   ```
+
+   `sc view` prints a short JSON summary:
+
+   ```json
+   {"bytes_written":22508,"is_lower_bound_only":false,"output_path":"./worked-example.html","run_id":"worked-example","schema_version":"1.0.0","trace_id":"00000000000000000000000000000001","warning_count":0}
+   ```
+
+2. **Add a simulation or comparison panel (optional).**
+
+   `--simulation` embeds a what-if result from `sc simulate`; `--compare` embeds a comparison report from `sc compare`.
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc simulate --run worked-example --node branch_a --duration-ms 30 > simulation.json
+   sc view --run worked-example --simulation ./simulation.json --out ./worked-example.html
+
+   sc compare --baseline order-csharp-baseline --candidate order-rust-candidate \
+     --mapping ./fixtures/migration/operation-mapping.v1.json > comparison.json
+   sc view --run order-csharp-baseline --compare ./comparison.json --out ./migration-report.html
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc simulate --run worked-example --node branch_a --duration-ms 30 | Out-File -Encoding utf8NoBOM simulation.json
+   sc view --run worked-example --simulation ./simulation.json --out ./worked-example.html
+
+   sc compare --baseline order-csharp-baseline --candidate order-rust-candidate `
+     --mapping ./fixtures/migration/operation-mapping.v1.json | Out-File -Encoding utf8NoBOM comparison.json
+   sc view --run order-csharp-baseline --compare ./comparison.json --out ./migration-report.html
+   ```
+
+   </TabItem>
+   </Tabs>
+
+3. **Open the file in any browser.**
+
+   The file makes no network requests, so you can attach it to a pull request or an incident ticket as is. Span names and attributes are escaped before they are written, so a hostile span name cannot run script in the report.
+
+</Steps>
+
+## Option 2: Run the React explorer
+
+<Steps>
+
+1. **Install and start the explorer.**
+
+   ```bash
+   cd ui
+   npm install
+   npm run dev
+   ```
+
+   The dev server listens on `http://127.0.0.1:5173`. Open that address.
+
+2. **Look at the built-in example.**
+
+   The explorer starts in offline mode with the 100 ms worked example and a sample comparison already loaded. **Offline Worked Example** in the header brings you back to it at any time.
+
+3. **Load your own run from a file.**
+
+   Save the output of `sc graph` and upload it with **Upload Graph JSON**. The explorer accepts either `sc graph` output or a bare `GraphSnapshot` v1 file.
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc graph --run order-csharp-baseline > order-csharp-baseline.graph.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc graph --run order-csharp-baseline | Out-File -Encoding utf8NoBOM order-csharp-baseline.graph.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   To view a comparison, open the compare view and use **Upload Comparison JSON** with a file from `sc compare`.
+
+4. **Connect to a running server (optional).**
+
+   Live mode reads runs over the HTTP API instead of from files. In a second terminal, start the server on its default address with the same store you imported into:
+
+   ```bash
+   sc serve --store .systemcircuit/runs
+   ```
+
+   The Vite dev server forwards every `/v1` request to `http://127.0.0.1:8090`. Clear the server URL field in the explorer header, so that requests go through that forwarder, then select **Connect Live**. Pick a run and a trace from the lists that appear.
+
+</Steps>
+
+<Aside type="caution">
+Live mode has two limits. The explorer accepts only loopback server URLs (`127.0.0.1`, `localhost`, `::1`), and it does not send an `Authorization` header, so it works only with a local `sc serve` started with the default `--auth none`. To look at runs on a server that requires authentication, save `sc graph` output and use **Upload Graph JSON**.
+</Aside>
+
+## Link a node to your vendor logs
+
+The explorer can open the selected trace in Datadog, Kibana, Grafana, Chronicle, New Relic, Kusto, or Splunk. Choose the platform and enter the base URL of your instance. The explorer rejects `javascript:`, `data:`, `file:`, and URLs with embedded credentials, URL-encodes trace and span IDs, and opens the link in a new tab with `rel="noopener noreferrer"`.
+
+## Expected result
+
+You can see the run's nodes, the highlighted critical path, each node's slack, and every warning, either in a single HTML file or in the explorer.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `sc view` fails with `failed to parse SimulationResult JSON ... expected value at line 1 column 1` | The JSON file starts with a byte-order mark. In PowerShell, write it with `Out-File -Encoding utf8NoBOM`. |
+| **Connect Live** reports `Could not connect to http://127.0.0.1:8090` | `sc serve` sends no CORS headers, so the browser blocks direct calls from port 5173. Clear the server URL field to use the dev-server forwarder, and check that `sc serve` runs on `127.0.0.1:8090`. |
+| `Refusing non-loopback server URL` | The explorer only talks to loopback servers. Use file upload for remote runs. |
+| `[UNAUTHORIZED] missing or invalid credentials` | The server runs with `--auth bearer` or `--auth oidc`. The explorer cannot send credentials; use file upload. |
+| `Uploaded JSON must be a GraphSnapshot v1 or GraphDetailResponse.` | You uploaded `sc import` output or a raw trace. Upload `sc graph` output instead. |
+
+## Next
+
+- [Simulate a fix](/SystemCircuit/guides/what-if-simulation/)
+- [Run the server](/SystemCircuit/guides/run-the-server/)
+- [Compare two releases](/SystemCircuit/guides/compare-releases/)

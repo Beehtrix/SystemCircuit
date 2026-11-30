@@ -1,0 +1,149 @@
+---
+title: Compare two releases
+description: Import a baseline run and a candidate run of the same workload, compare them with sc compare, and read the latency deltas and warnings.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Use this guide to answer "did this release make the request slower, and where?" You import traces from the old version (the baseline) and the new version (the candidate), and `sc compare` lines up their operations and reports latency percentiles, per-operation deltas, and anything that makes the comparison less trustworthy.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- One trace file for each version, captured under the same workload: same requests, same data, same environment. A file can hold up to 1,000 traces; more traces give more meaningful percentiles.
+- Operations tagged with the same `systemcircuit.operation.id` on both sides, or a mapping file. See [Instrument with the SDKs](/SystemCircuit/guides/instrument-with-sdks/).
+
+The examples use the two sample order traces in [`fixtures/migration/traces/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/fixtures/migration/traces). Each holds a single trace, so every percentile below equals that one sample.
+
+## Steps
+
+<Steps>
+
+1. **Import both runs with the same workload ID.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json \
+     --run order-csharp-baseline --source-revision csharp-v1 --workload-id synthetic-order-v1
+
+   sc import ./fixtures/migration/traces/rust-order-gold.otlp.json \
+     --run order-rust-candidate --source-revision rust-v1 --workload-id synthetic-order-v1
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json `
+     --run order-csharp-baseline --source-revision csharp-v1 --workload-id synthetic-order-v1
+
+   sc import ./fixtures/migration/traces/rust-order-gold.otlp.json `
+     --run order-rust-candidate --source-revision rust-v1 --workload-id synthetic-order-v1
+   ```
+
+   </TabItem>
+   </Tabs>
+
+2. **Run the comparison and save the report.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc compare --baseline order-csharp-baseline --candidate order-rust-candidate > comparison.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc compare --baseline order-csharp-baseline --candidate order-rust-candidate | Out-File -Encoding utf8NoBOM comparison.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   If the two versions use different span names for the same work, add `--mapping <file>`. See [Plan a language migration](/SystemCircuit/guides/language-migration/).
+
+3. **Check the warnings first.**
+
+   ```json
+   "warnings": [],
+   "unmatched_baseline_operations": [],
+   "unmatched_candidate_operations": []
+   ```
+
+   An empty list means the two runs are comparable. `sc compare` still exits with code 0 when there are warnings, so read them before you read the numbers. The [troubleshooting table](#troubleshooting) explains each code.
+
+4. **Read the end-to-end latency.**
+
+   `matched_success_baseline` and `matched_success_candidate` cover only traces that succeeded, so errors that fail fast cannot make a release look faster. `all_outcomes_*` include every trace.
+
+   ```json
+   "matched_success_baseline":  { "sample_count": 1, "p50_ns": 25618600, "p95_ns": 25618600, "p99_ns": 25618600, "min_ns": 25618600, "max_ns": 25618600 },
+   "matched_success_candidate": { "sample_count": 1, "p50_ns": 21125100, "p95_ns": 21125100, "p99_ns": 21125100, "min_ns": 21125100, "max_ns": 21125100 }
+   ```
+
+   Here the candidate request takes 21.1 ms against 25.6 ms for the baseline.
+
+5. **Find the operations that moved.**
+
+   Each entry in `operation_comparisons` has the operation's exclusive-time distribution on both sides, its time on the critical path, and the deltas:
+
+   | `canonical_operation_id` | `status` | Baseline p50 (ns) | Candidate p50 (ns) | `delta_p50_ns` |
+   | --- | --- | ---: | ---: | ---: |
+   | `order.create` | `matched` | 1,421,500 | 103,500 | -1,318,000 |
+   | `order.inventory` | `matched` | 24,174,100 | 20,993,400 | -3,180,700 |
+   | `order.payment` | `matched` | 23,366,900 | 20,973,100 | -2,393,800 |
+   | `order.persist` | `matched` | 19,700 | 12,600 | -7,100 |
+   | `order.validate` | `matched` | 3,300 | 15,600 | 12,300 |
+
+   `order.validate` got slower, but it is far off the critical path, so it does not matter for end-to-end latency. `order.inventory` is the only operation with nonzero `baseline_critical_path_ns` and `candidate_critical_path_ns`: it is the bottleneck in both versions, and its 3.2 ms gain is where the improvement comes from. Prioritize deltas on operations with critical-path time.
+
+6. **Share the result (optional).**
+
+   ```bash
+   sc view --run order-csharp-baseline --compare ./comparison.json --out ./comparison-report.html
+   ```
+
+   The HTML file has a side-by-side comparison panel and works offline.
+
+</Steps>
+
+<Aside type="caution">
+Do not add up per-operation percentiles to estimate end-to-end percentiles; p95 values from different requests do not sum. Use `matched_success_*` for end-to-end numbers, and treat any delta from a handful of traces as a hint to investigate, not a verdict. To prove an improvement, run a controlled experiment. See [Experiments](/SystemCircuit/learn/experiments/).
+</Aside>
+
+## Expected result
+
+`comparison.json` holds a `ComparisonReport` with an empty or explained `warnings` list, end-to-end distributions for both runs, and one `operation_comparisons` entry per operation.
+
+## Troubleshooting
+
+Each warning in the report has a `code`, a `message`, and the affected `node_ids`.
+
+| Warning code | What it means | What to do |
+| --- | --- | --- |
+| `COMPARISON_WORKLOAD_MISMATCH` | The runs have different `--workload-id` values. | Re-import with the same workload ID, or accept that you are comparing different workloads. |
+| `COMPARISON_SCENARIO_MISMATCH` | The traces carry different `systemcircuit.scenario.id` values. | Capture both runs under the same scenario. |
+| `UNMATCHED_BASELINE_OPERATION` / `UNMATCHED_CANDIDATE_OPERATION` | An operation exists on only one side. | Tag both sides with the same operation ID, or add a mapping file. |
+| `OPERATION_REMOVED` | An operation the mapping marks as removed appears only in the baseline. | Expected after a deliberate removal. |
+| `CANDIDATE_ERROR_RATE_INCREASED` | The candidate has more error traces than the baseline. | Treat as a regression, whatever the latency says. |
+| `OUTCOME_STRATIFICATION_ERRORS` | At least one trace ended in an error. | Read `matched_success_*`, which leave those traces out. |
+| `COMPARISON_INCOMPLETE_DATA` | A graph is partial or sampled. | Check the import warnings, such as `MISSING_PARENT_SPAN`. |
+| `COMPARISON_CLOCK_SKEW_SUSPECTED` | Clock skew was found in one of the runs. | Cross-host timing deltas are less reliable. |
+
+Other errors:
+
+- `failed to read manifest for run '<run>'`: the run does not exist in this store. Check the run ID and `--store`.
+- `operation mapping JSON object must contain a 'mappings' array`: the mapping file has the wrong shape. See [Plan a language migration](/SystemCircuit/guides/language-migration/).
+
+## Next
+
+- [Gate regressions in CI](/SystemCircuit/guides/ci-regression-gate/)
+- [Plan a language migration](/SystemCircuit/guides/language-migration/)
+- [Comparing runs](/SystemCircuit/learn/comparing-runs/)

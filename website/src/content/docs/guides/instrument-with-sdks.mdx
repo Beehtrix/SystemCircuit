@@ -1,0 +1,295 @@
+---
+title: Instrument with the SDKs
+description: Tag spans with canonical systemcircuit.operation.id values and block sensitive attributes using the Rust, .NET, Node.js, Python, Go, Java, or C++ helpers.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+SystemCircuit reads ordinary OpenTelemetry traces. The SDK helpers are optional: they add a few canonical attributes to the spans you already create, so that `sc compare` can match operations across releases and languages, and they refuse attribute keys that look like secrets or personal data. They do not replace your OpenTelemetry SDK or exporter.
+
+## What the helpers add
+
+| Attribute | Meaning |
+| --- | --- |
+| `systemcircuit.operation.id` | Language-neutral business operation, such as `order.payment`. This is what `sc compare` matches on. |
+| `systemcircuit.scenario.id` | Optional scenario or workload name. `sc compare` warns when baseline and candidate scenarios differ. |
+| `systemcircuit.experiment.arm` | Optional experiment arm, `baseline` or `candidate`. |
+| `systemcircuit.edge.kind` | Optional causal edge kind. |
+| `systemcircuit.schema.version` | Always `1.0.0`. |
+
+Every helper rejects attribute keys that are empty or contain `authorization`, `cookie`, `password`, `token`, `secret`, `connection_string`, `user_id`, `body`, or `payload` (case-insensitive). `sc import` strips the same keys again on its side.
+
+## Status of each SDK
+
+| Language | Location | How it is checked | Published package |
+| --- | --- | --- | --- |
+| Rust (`tracing`) | [`crates/sdk`](https://github.com/Manish0Jha/SystemCircuit/tree/main/crates/sdk) | Workspace tests | No; use a Git or path dependency |
+| .NET (`ActivitySource`) | [`sdk/dotnet`](https://github.com/Manish0Jha/SystemCircuit/tree/main/sdk/dotnet) | CI build and tests (.NET 10) | No; use a project reference |
+| Node.js / TypeScript | [`sdk/node`](https://github.com/Manish0Jha/SystemCircuit/tree/main/sdk/node) | CI tests; quickstart example runs | Not on npm yet; install from the repository |
+| Python | [`sdk/python`](https://github.com/Manish0Jha/SystemCircuit/tree/main/sdk/python) | CI tests; quickstart example runs | Not on PyPI yet; install from the repository |
+| Go | [`sdk/go`](https://github.com/Manish0Jha/SystemCircuit/tree/main/sdk/go) | CI tests only | Go module in the repository |
+| Java 17+ | [`sdk/java`](https://github.com/Manish0Jha/SystemCircuit/tree/main/sdk/java) | CI tests only | Not on Maven Central; build with `mvn install` |
+| C++17 | [`sdk/cpp`](https://github.com/Manish0Jha/SystemCircuit/tree/main/sdk/cpp) | CI tests only | Header-only; add with CMake |
+
+<Aside type="caution">
+The Go, Java, and C++ helpers are exercised only by their unit tests in CI. They have not been used against a real service and traced end to end through `sc import` yet.
+</Aside>
+
+## Steps
+
+<Steps>
+
+1. **Choose canonical operation IDs.**
+
+   Name the business steps of a request in a way that does not depend on the language or framework: `order.create`, `order.validate`, `order.inventory`, `order.payment`, `order.persist`. Use the same IDs in every implementation you want to compare.
+
+2. **Add the helper to your project.**
+
+   <Tabs syncKey="sdk-lang">
+   <TabItem label="Rust">
+
+   ```toml title="Cargo.toml"
+   [dependencies]
+   systemcircuit-sdk = { git = "https://github.com/Manish0Jha/SystemCircuit" }
+   tracing = "0.1"
+   ```
+
+   </TabItem>
+   <TabItem label=".NET">
+
+   ```bash
+   dotnet add reference path/to/SystemCircuit/sdk/dotnet/SystemCircuit.Sdk/SystemCircuit.Sdk.csproj
+   ```
+
+   The project targets `net10.0`.
+
+   </TabItem>
+   <TabItem label="Node.js">
+
+   ```bash
+   npm --prefix path/to/SystemCircuit/sdk/node install
+   npm --prefix path/to/SystemCircuit/sdk/node run build
+   npm install path/to/SystemCircuit/sdk/node @opentelemetry/api
+   ```
+
+   </TabItem>
+   <TabItem label="Python">
+
+   ```bash
+   pip install "path/to/SystemCircuit/sdk/python[otel]"
+   ```
+
+   The `otel` extra installs `opentelemetry-api`. Python 3.9 or later.
+
+   </TabItem>
+   <TabItem label="Go">
+
+   ```bash
+   go get github.com/Manish0Jha/SystemCircuit/sdk/go
+   ```
+
+   The module has no dependencies of its own.
+
+   </TabItem>
+   <TabItem label="Java">
+
+   ```bash
+   cd path/to/SystemCircuit/sdk/java
+   mvn install
+   ```
+
+   Then depend on `io.systemcircuit:systemcircuit-sdk:0.1.0-alpha.0`.
+
+   </TabItem>
+   <TabItem label="C++">
+
+   ```cmake
+   add_subdirectory(path/to/SystemCircuit/sdk/cpp)
+   target_link_libraries(my_service PRIVATE systemcircuit::sdk)
+   ```
+
+   </TabItem>
+   </Tabs>
+
+3. **Tag the span for each operation.**
+
+   <Tabs syncKey="sdk-lang">
+   <TabItem label="Rust">
+
+   ```rust
+   use systemcircuit_sdk::{operation_span, OperationAnnotation};
+
+   let annotation = OperationAnnotation::new("order.inventory")
+       .with_scenario("checkout-peak")
+       .with_experiment_arm("candidate");
+   let span = operation_span("inventory.check", &annotation);
+   let _guard = span.enter();
+   // check inventory
+   ```
+
+   `operation_span` creates a `tracing` span with the canonical fields and records the display name in `operation.name`. Export it with `tracing-opentelemetry` as usual. `try_add_tag` returns an error for sensitive keys, and `to_attributes()` returns all canonical and extra attributes as a map.
+
+   </TabItem>
+   <TabItem label=".NET">
+
+   ```csharp
+   using SystemCircuit.Sdk;
+
+   using var source = new SystemCircuitActivitySource("Orders.Api");
+
+   using var activity = source.StartOperation(
+       "order.payment",
+       displayName: "Payment.Authorize",
+       scenarioId: "checkout-peak");
+   SystemCircuitActivitySource.TrySetSafeTag(activity, "http.request.method", "POST");   // true
+   SystemCircuitActivitySource.TrySetSafeTag(activity, "authorization", "Bearer ...");   // false, not set
+   ```
+
+   `StartOperation` returns `null` when no listener samples the source, and `TrySetSafeTag` then returns `false`. Register the source's name with your OpenTelemetry tracer provider.
+
+   </TabItem>
+   <TabItem label="Node.js">
+
+   ```ts
+   import { trace } from "@opentelemetry/api";
+   import { OperationAnnotation, trySetSafeAttribute, withOperationSpan } from "@systemcircuit/sdk";
+
+   const tracer = trace.getTracer("checkout-service");
+   const annotation = new OperationAnnotation("order.payment")
+     .withScenario("checkout-peak")
+     .tryAddTag("http.request.method", "POST");
+
+   await withOperationSpan(tracer, "payment.authorize", annotation, async (span) => {
+     trySetSafeAttribute(span, "retry.attempt", "1");      // true
+     trySetSafeAttribute(span, "authorization", "Bearer"); // false, not set
+   });
+   ```
+
+   </TabItem>
+   <TabItem label="Python">
+
+   ```python
+   from opentelemetry import trace
+   from systemcircuit_sdk import OperationAnnotation, operation_span, try_set_safe_attribute
+
+   tracer = trace.get_tracer("checkout-service")
+   annotation = (
+       OperationAnnotation("order.payment")
+       .with_scenario("checkout-peak")
+       .try_add_tag("http.request.method", "POST")
+   )
+
+   with operation_span(tracer, "payment.authorize", annotation) as span:
+       try_set_safe_attribute(span, "retry.attempt", "1")         # True
+       try_set_safe_attribute(span, "authorization", "Bearer")    # False, not set
+   ```
+
+   </TabItem>
+   <TabItem label="Go">
+
+   ```go
+   ctx, span := otel.Tracer("orders-service").Start(ctx, "order.checkout")
+   defer span.End()
+
+   ann := systemcircuit.NewOperationAnnotation("order.checkout").WithScenario("checkout-peak")
+   if err := ann.TryAddTag("http.request.method", "POST"); err != nil {
+       return err
+   }
+   setter := systemcircuit.SpanAttributeSetterFunc(func(key, value string) {
+       span.SetAttributes(attribute.String(key, value))
+   })
+   systemcircuit.ApplyAnnotation(setter, ann)
+   systemcircuit.TrySetSafeAttribute(setter, "retry.attempt", "1")
+   ```
+
+   Import the package as `systemcircuit "github.com/Manish0Jha/SystemCircuit/sdk/go"`.
+
+   </TabItem>
+   <TabItem label="Java">
+
+   ```java
+   OperationAnnotation annotation = new OperationAnnotation("order.checkout")
+           .withScenario("checkout-peak")
+           .tryAddTag("http.request.method", "POST");
+
+   Span span = SystemCircuitTracer.startOperation(TRACER, "order.checkout", annotation);
+   try (Scope scope = span.makeCurrent()) {
+       SystemCircuitTracer.trySetSafeAttribute(span, "retry.attempt", "1");
+   } finally {
+       span.end();
+   }
+   ```
+
+   `tryAddTag` throws `IllegalArgumentException` for sensitive keys; `trySetSafeAttribute` returns `false`.
+
+   </TabItem>
+   <TabItem label="C++">
+
+   ```cpp
+   #include <systemcircuit/sdk.hpp>
+
+   auto span = tracer->StartSpan("order.checkout");
+   systemcircuit::OperationAnnotation ann("order.checkout");
+   ann.with_scenario("checkout-peak");
+   ann.try_add_tag("http.request.method", "POST");
+   systemcircuit::apply_annotation(*span, ann);
+   systemcircuit::try_set_safe_attribute(*span, "retry.attempt", "1");
+   span->End();
+   ```
+
+   </TabItem>
+   </Tabs>
+
+4. **Export traces and import them.**
+
+   Export with your normal OpenTelemetry pipeline as OTLP, then load the traces with `sc import` or send them to `sc serve`. Check the result with `sc graph`: each node's `canonical_operation_id` should show your IDs. See [Import traces](/SystemCircuit/guides/import-traces/).
+
+</Steps>
+
+## Try it without a service
+
+The Node.js and Python quickstarts build a small checkout span tree with an in-memory tracer and print it, together with an audit of which keys were blocked. From the repository root:
+
+```bash
+node examples/quickstart-node/index.mjs
+python examples/quickstart-python/app.py
+```
+
+Both print JSON that starts like this (Python shown):
+
+```json
+{
+  "sdk": "systemcircuit_sdk",
+  "scenario": "checkout-quickstart",
+  "sensitive_key_guard_audit": [
+    {
+      "check": "OperationAnnotation.try_add_tag('user_id', ...)",
+      "is_sensitive_key": true,
+      "blocked": true,
+      "error": "refusing to attach sensitive telemetry attribute key 'user_id'"
+    }
+  ]
+}
+```
+
+If `sdk/node/dist/index.js` is missing, run `npm --prefix sdk/node run build` first.
+
+## Expected result
+
+Spans from your service carry `systemcircuit.operation.id`, `sc graph` shows those IDs as `canonical_operation_id`, and `sc compare` reports the operations as `matched` without a mapping file.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| A tag you set is missing | Its key contains a blocked token, for example `session_token` contains `token`. Rename the key. |
+| `refusing to attach sensitive telemetry attribute key '<key>'` | The same check, from `try_add_tag` / `tryAddTag`. |
+| .NET `StartOperation` returns `null` | No `ActivityListener` samples the source. Add the source name to your OpenTelemetry tracer provider. |
+| `sc compare` reports `UNMATCHED_*` operations | One side does not set `systemcircuit.operation.id`, or the IDs differ. Fix the IDs or add a mapping file; see [Plan a language migration](/SystemCircuit/guides/language-migration/). |
+| `npm install @systemcircuit/sdk` fails | The package is not on npm. Install from the repository path. |
+
+## Next
+
+- [Plan a language migration](/SystemCircuit/guides/language-migration/)
+- [Compare two releases](/SystemCircuit/guides/compare-releases/)
+- [Data contracts](/SystemCircuit/reference/data-contracts/)

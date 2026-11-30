@@ -1,0 +1,144 @@
+---
+title: Simulate a fix
+description: Use sc simulate to predict how much end-to-end latency a faster step would save, and whether the bottleneck would move, before you build it.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+Before you spend a sprint making a step faster, check whether it would help. `sc simulate` takes a stored trace, pretends one node took a different time, and recomputes the critical path with the same dependency graph. It tells you the predicted saving and whether another branch becomes the bottleneck.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- An imported run. The examples use the worked example from the [Quickstart](/SystemCircuit/start/quickstart/):
+
+  ```bash
+  sc import ./fixtures/synthetic/worked_example.json --run worked-example
+  ```
+
+  It is a 100 ms request: `root_setup` (10 ms), then `branch_a` (70 ms) and `branch_b` (40 ms) in parallel, then `root_join_final` (20 ms).
+
+## Steps
+
+<Steps>
+
+1. **Find the candidates.**
+
+   Run `sc graph` and look at `critical_path.node_timings`. Nodes with `slack_ns` of 0 are on the critical path; those are the only ones where a speed-up can shorten the request.
+
+   ```bash
+   sc graph --run worked-example
+   ```
+
+   | Node | `duration_ns` | `slack_ns` |
+   | --- | ---: | ---: |
+   | `root_setup` | 10,000,000 | 0 |
+   | `branch_a` | 70,000,000 | 0 |
+   | `branch_b` | 40,000,000 | 30,000,000 |
+   | `root_join_final` | 20,000,000 | 0 |
+
+   Use the node ID (the key in `node_timings`), not the operation name, in the next step.
+
+2. **Simulate speeding up a node with slack.**
+
+   ```bash
+   sc simulate --run worked-example --node branch_b --duration-ms 10
+   ```
+
+   ```json
+   {
+     "baseline_critical_path_ns": 100000000,
+     "simulated_critical_path_ns": 100000000,
+     "predicted_savings_ns": 0,
+     "path_switched": false,
+     "provenance": "SIMULATED",
+     "warnings": [
+       { "code": "SIMULATION_ZERO_SAVINGS", "message": "Duration reduction produced 0 ns critical-path savings because overridden node(s) had schedule slack or remained off the critical path.", "node_ids": ["branch_b"] }
+     ]
+   }
+   ```
+
+   Making `branch_b` four times faster saves nothing: it already waits 30 ms for `branch_a`.
+
+3. **Simulate speeding up a critical node.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc simulate --run worked-example --node branch_a --duration-ms 30 > simulation.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc simulate --run worked-example --node branch_a --duration-ms 30 | Out-File -Encoding utf8NoBOM simulation.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   ```json
+   {
+     "baseline_critical_nodes": ["root_setup", "branch_a", "root_join_final"],
+     "simulated_critical_nodes": ["root_setup", "branch_b", "root_join_final"],
+     "baseline_critical_path_ns": 100000000,
+     "simulated_critical_path_ns": 70000000,
+     "predicted_savings_ns": 30000000,
+     "path_switched": true,
+     "provenance": "SIMULATED"
+   }
+   ```
+
+   Cutting `branch_a` by 40 ms saves only 30 ms, because `branch_b` (40 ms) becomes the new bottleneck. The report adds a `SIMULATION_PATH_SWITCHED` warning, and any further work on `branch_a` would bring nothing.
+
+4. **Read the assumptions.**
+
+   Every result has an `assumptions` list. In short: the dependency graph stays the same, there is no model of queueing, locks, retries, or backpressure, and load and outcomes stay constant. The result is a conditional prediction, not a measurement.
+
+5. **Share the result (optional).**
+
+   ```bash
+   sc view --run worked-example --simulation ./simulation.json --out ./capacity-brief.html
+   ```
+
+</Steps>
+
+<Aside type="caution">
+A simulation ranks ideas; it does not prove them. When a fix changes contention (a cache in front of a shared database, for example), the real effect can differ. Validate the winning idea with a controlled experiment. See [Simulation](/SystemCircuit/learn/simulation/) and [Experiments](/SystemCircuit/learn/experiments/).
+</Aside>
+
+## Simulate through the HTTP API
+
+The server exposes the same calculation at `POST /v1/simulations`. The request names the run, the trace, and one or more overrides in nanoseconds:
+
+```bash
+curl -s -X POST http://127.0.0.1:8090/v1/simulations \
+  -H "Content-Type: application/json" \
+  -d '{"run_id":"order-csharp","trace_id":"9575f068b38234b07c60574fd7144489","request":{"schema_version":"1.0.0","request_id":"sim-inventory-10ms","run_id":"order-csharp","trace_id":"9575f068b38234b07c60574fd7144489","outcome_id":null,"overrides":[{"node_id":"8e6cd85c6869a4f1","target_duration_ns":10000000}]}}'
+```
+
+For the sample C# order trace, cutting `order.inventory` to 10 ms predicts a saving of only 807,200 ns (0.8 ms), because `order.payment` then becomes the bottleneck. Add an `Authorization` header if the server requires one; see [Run the server](/SystemCircuit/guides/run-the-server/).
+
+## Expected result
+
+You have a `SimulationResult` with `predicted_savings_ns`, `path_switched`, and the new critical nodes, stamped `"provenance": "SIMULATED"`.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `override target node '<id>' not found in snapshot` | `--node` takes a node ID from `node_timings`, not an operation or span name. For OTLP traces the node ID is the span ID. |
+| `predicted_savings_ns` is 0 | The node has slack. Pick a node with `slack_ns` of 0. |
+| The saving is smaller than the time you removed | Another branch became the bottleneck (`path_switched: true`). Look at `simulated_critical_nodes` for the next target. |
+| The run has several traces and the wrong one is simulated | Add `--trace <trace_id>`. Without it, `sc simulate` uses the first trace ID in sorted order. |
+| You want to simulate a slowdown | `--duration-ms` can be larger than the current duration. |
+
+## Next
+
+- [Compare two releases](/SystemCircuit/guides/compare-releases/)
+- [Explore a trace in the browser](/SystemCircuit/guides/web-explorer/)
+- [Simulation](/SystemCircuit/learn/simulation/)

@@ -1,0 +1,166 @@
+---
+title: Ingest from a message bus
+description: Run sc worker to pull telemetry from NATS JetStream, Kafka, Azure Event Hubs, Amazon SQS, or Google Pub/Sub into a run store, and publish lifecycle events.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+`sc worker` decouples trace ingestion from the HTTP server. Producers publish telemetry to a topic, queue, or subject; the worker pulls each message, imports it with the same limits and redaction as `sc serve`, writes the run to a store, and publishes a lifecycle CloudEvent. This guide sets up one worker.
+
+<Aside type="caution" title="Verification status">
+NATS JetStream, Kafka (Redpanda), Amazon SQS (LocalStack), and the Google Pub/Sub emulator pass the project's end-to-end scenario against local emulators: import, lifecycle-event skip, duplicate redelivery, no re-read after acknowledgement, and delivery to a separate events destination. None has been run against the hosted cloud service. The Azure Event Hubs code path passes only against Redpanda over plaintext; its TLS and SASL connection to real Azure Event Hubs is untested. Pub/Sub authentication through the GKE metadata server (Workload Identity) is untested. See [Status](/SystemCircuit/operate/status/).
+</Aside>
+
+## Before you start
+
+You need:
+
+- An `sc` binary built with the Cargo feature for your broker: `nats`, `kafka`, `eventhubs`, `sqs`, or `pubsub` (`event-buses` enables all of them, plus `eventgrid`). The `sc-linux-x86_64-cloud` release build and the image built from the repository's Dockerfile include all of them. See [Cargo features](/SystemCircuit/reference/cargo-features/).
+- A store that the worker and the server can both reach. If the worker runs on another machine or in another pod, that means cloud storage. See [Use cloud storage](/SystemCircuit/guides/cloud-storage/).
+- Two destinations on the broker: one for incoming telemetry (`--from`) and a different one for lifecycle events (`--events`).
+
+## How the worker behaves
+
+| Topic | Behavior |
+| --- | --- |
+| Separate destinations | The worker reads `--from` and publishes `io.systemcircuit.run.imported` and `io.systemcircuit.import.failed` to `--events`. It refuses to start if both point at the same topic, queue, or subject. |
+| Lifecycle events on the source | SystemCircuit's own lifecycle events found on `--from` are acknowledged and skipped, never imported. |
+| Tenant | Every message is imported into `--tenant` (default `local`). A message whose `systemcircuittenantid` names another tenant is rejected. |
+| Acknowledgement | A message is acknowledged only after its run is stored, or when it is permanently invalid (an `import.failed` event is published). If storage fails, the message is left for redelivery. |
+| Duplicates | Without a `systemcircuitrunid`, the run ID is derived from the payload's SHA-256, so a redelivered message is detected and acknowledged as a duplicate. |
+| NATS | Uses JetStream. Streams are created per subject, and the worker uses a durable pull consumer named `systemcircuit-worker-<subject>`. The NATS server must run with JetStream enabled (`-js`). |
+| Kafka and Event Hubs | The worker reads every partition and stores offsets itself, in the run store (`.worker-state/` locally, `worker-state/` in object storage), keyed by consumer group. Offsets are not committed to the broker. Run one worker replica per group. The topic must already exist. |
+| Event Grid | Push-only. `sc worker` cannot consume it; configure an Event Grid subscription that pushes to `POST /v1/events/cloudevents` on `sc serve` instead. |
+
+## Broker URIs
+
+| Broker | URI |
+| --- | --- |
+| In memory (testing) | `memory://` |
+| NATS JetStream | `nats://<host>[:<port>]/<subject>` |
+| Kafka | `kafka://<broker1>[,<broker2>...]/<topic>[?group_id=<group>]` (group defaults to `systemcircuit`) |
+| Azure Event Hubs | `eventhubs://<namespace>/<event_hub>[?consumer_group=<group>]` (group defaults to `$Default`; a bare namespace name connects to `<namespace>.servicebus.windows.net:9093`) |
+| Amazon SQS | `sqs://<region>/<account_id>/<queue>` |
+| Google Pub/Sub | `pubsub://<project>/<topic>[/<subscription>]` (subscription defaults to `<topic>-sub`) |
+| Azure Event Grid (`--events` on `sc serve` only) | `eventgrid://<host>[/<path>]` |
+
+See [Event bus URIs](/SystemCircuit/reference/event-bus-uris/) for every option.
+
+## Steps
+
+This example uses NATS JetStream and an S3-compatible bucket.
+
+<Steps>
+
+1. **Start the broker with JetStream (local test only).**
+
+   ```bash
+   docker run -d --name sc-nats -p 4222:4222 nats:2-alpine -js
+   ```
+
+2. **Set credentials for the broker and the store.**
+
+   For NATS, set `SYSTEMCIRCUIT_NATS_TOKEN`, or `SYSTEMCIRCUIT_NATS_USER` and `SYSTEMCIRCUIT_NATS_PASSWORD`, if your server needs them, and `SYSTEMCIRCUIT_NATS_TLS=1` to require TLS. The local container above needs none. Other brokers:
+
+   | Broker | Variables |
+   | --- | --- |
+   | Kafka | `SYSTEMCIRCUIT_KAFKA_TLS=1`, `SYSTEMCIRCUIT_KAFKA_SASL_USERNAME`, `SYSTEMCIRCUIT_KAFKA_SASL_PASSWORD` (SASL/PLAIN) |
+   | Event Hubs | `SYSTEMCIRCUIT_EVENTHUBS_CONNECTION_STRING` (required; used as the SASL/PLAIN password over TLS on port 9093) |
+   | SQS | The standard AWS chain, for example `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`; `AWS_ENDPOINT_URL` for LocalStack |
+   | Pub/Sub | GKE Workload Identity through the metadata server, or `GOOGLE_OAUTH_ACCESS_TOKEN` (expires after about an hour and is not refreshed); `PUBSUB_EMULATOR_HOST` for the emulator |
+
+3. **Start the worker.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc worker \
+     --from nats://127.0.0.1:4222/systemcircuit.traces.ingest \
+     --events nats://127.0.0.1:4222/systemcircuit.events \
+     --store "s3://systemcircuit-runs/runs?region=us-east-1&endpoint=http://127.0.0.1:4566" \
+     --tenant team-a \
+     --format auto
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc worker `
+     --from nats://127.0.0.1:4222/systemcircuit.traces.ingest `
+     --events nats://127.0.0.1:4222/systemcircuit.events `
+     --store "s3://systemcircuit-runs/runs?region=us-east-1&endpoint=http://127.0.0.1:4566" `
+     --tenant team-a `
+     --format auto
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   The worker runs until you stop it. Add `--max-messages <N>` to exit after `N` messages, which is useful in tests. When it exits, it prints a summary:
+
+   ```json
+   {"broker":"memory","messages_duplicate":0,"messages_failed":0,"messages_processed":0,"messages_retried":0,"messages_skipped":0,"runs_imported":[],"schema_version":"1.0.0","tenant_id":"local"}
+   ```
+
+   (This summary comes from `sc worker --from memory:// --max-messages 1`, which has nothing to read.)
+
+4. **Publish telemetry to the ingest subject.**
+
+   A message can be a raw telemetry payload (OTLP/JSON or a vendor export), or a CloudEvents v1.0 envelope whose `data` holds the payload. Use the type `io.systemcircuit.trace.ingest`, or any type that is not a SystemCircuit lifecycle type. Optional extension attributes:
+
+   ```json
+   {
+     "specversion": "1.0",
+     "id": "evt-0001",
+     "source": "urn:example:exporter",
+     "type": "io.systemcircuit.trace.ingest",
+     "datacontenttype": "application/json",
+     "systemcircuitformat": "datadog",
+     "systemcircuitrunid": "checkout-incident-409",
+     "data": { "spans": [ "..." ] }
+   }
+   ```
+
+   `systemcircuitformat` names the telemetry format of `data`, and `systemcircuitrunid` names the run. The same envelope works with `POST /v1/events/cloudevents` on `sc serve`.
+
+5. **Check that runs arrive.**
+
+   Start `sc serve` with the same `--store`, and list the runs with credentials for the same tenant:
+
+   ```bash
+   curl -s -H "Authorization: Bearer $KEY" http://127.0.0.1:8090/v1/runs
+   ```
+
+   Subscribe to the events subject to see one `io.systemcircuit.run.imported` event per stored run, or `io.systemcircuit.import.failed` for messages that could not be imported.
+
+6. **Cap retries.**
+
+   A message that keeps failing to store is redelivered: SQS after its visibility timeout, Pub/Sub after a nack, JetStream after a delayed nak, and Kafka with a 1 to 60 second backoff on that partition. Configure a dead-letter queue, dead-letter topic, or redrive policy on the broker so that a poison message cannot retry forever.
+
+</Steps>
+
+## Expected result
+
+Each telemetry message on `--from` becomes a run in the store for `--tenant`, and a matching lifecycle event appears on `--events`.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| The worker refuses to start because `--from` and `--events` are the same | Use a separate topic, queue, or subject for lifecycle events. |
+| `failed to connect to NATS 'nats://127.0.0.1:4222': ... actively refused` | The broker is not running or not reachable at that address. |
+| NATS messages are never consumed | The NATS server runs without JetStream. Start it with `-js`. |
+| `Azure Event Grid is push-only and cannot be consumed by sc worker` | Point an Event Grid subscription at `POST /v1/events/cloudevents` on `sc serve` instead. |
+| Kafka messages are read twice after scaling out | Each replica reads every partition. Run exactly one worker per consumer group. |
+| Kafka worker fails on startup | The topic does not exist. Create it first; the worker does not create Kafka topics. |
+| A message is rejected for its tenant | Its `systemcircuittenantid` differs from `--tenant`. Run one worker per tenant, or remove the attribute. |
+| An `Unsupported` error naming a Cargo feature | The binary was built without that broker. |
+| Event Hubs fails to connect | `SYSTEMCIRCUIT_EVENTHUBS_CONNECTION_STRING` is missing or wrong. Real Event Hubs connections are untested; report what you find. |
+
+## Next
+
+- [Deploy on Kubernetes](/SystemCircuit/guides/kubernetes-helm/)
+- [CloudEvents reference](/SystemCircuit/reference/cloudevents/)
+- [Event bus URIs](/SystemCircuit/reference/event-bus-uris/)

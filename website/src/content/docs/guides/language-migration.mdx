@@ -1,0 +1,169 @@
+---
+title: Plan a language migration
+description: Compare a service and its rewrite in another language when span names differ, using canonical operation IDs and a mapping file.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+When you rewrite a service, for example from C# to Rust, the two versions rarely produce the same spans. Names change (`Payment.Authorize` becomes `payment.authorize`), and one step can turn into two. This guide shows you how to give both versions a shared vocabulary of operations so that `sc compare` can line them up, and how to check the result before you move traffic.
+
+The repository ships a complete example: a C# ASP.NET Core order API in [`examples/synthetic-order-csharp/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/examples/synthetic-order-csharp), a Rust Axum port in [`examples/synthetic-order-rust/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/examples/synthetic-order-rust), one trace from each in [`fixtures/migration/traces/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/fixtures/migration/traces), and the mapping file [`fixtures/migration/operation-mapping.v1.json`](https://github.com/Manish0Jha/SystemCircuit/blob/main/fixtures/migration/operation-mapping.v1.json).
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- The old and new service, both exporting OpenTelemetry traces as OTLP/JSON (or in a format `sc import` supports).
+- A repeatable workload you can run against both, such as a replay of recorded requests with a fixed seed.
+
+## Steps
+
+<Steps>
+
+1. **List the business operations.**
+
+   Write down the steps a request goes through, in language-neutral names. These become canonical operation IDs. The example uses:
+
+   | Canonical operation ID | C# span | Rust span(s) | Cardinality |
+   | --- | --- | --- | --- |
+   | `order.create` | `Order.Create` | `order.create` | 1:1 |
+   | `order.validate` | `Order.Validate` | `order.validate` | 1:1 |
+   | `order.inventory` | `Inventory.Check` | `inventory.check` | 1:1 |
+   | `order.payment` | `Payment.Authorize` | `payment.authorize`, `payment.limit_check` | 1:N |
+   | `order.persist` | `Order.Persist` | `order.persist` | 1:1 |
+
+2. **Tag spans with the canonical IDs where you can.**
+
+   If both services set the `systemcircuit.operation.id` attribute on their spans, `sc compare` matches operations without any mapping file. The SDK helpers set it for you: `SystemCircuitActivitySource.StartOperation` in .NET and `operation_span` in Rust. See [Instrument with the SDKs](/SystemCircuit/guides/instrument-with-sdks/).
+
+   The two sample traces are already tagged this way.
+
+3. **Write a mapping file for what you cannot tag.**
+
+   A mapping tells `sc compare` which span names on each side belong to one canonical operation. The simplest form is a JSON array:
+
+   ```json title="operation-mapping.json"
+   [
+     {
+       "canonical_operation_id": "order.payment",
+       "baseline_span_names": ["Payment.Authorize"],
+       "candidate_span_names": ["payment.authorize", "payment.limit_check"],
+       "mapping_notes": "The Rust service splits authorization into two spans."
+     }
+   ]
+   ```
+
+   `sc compare` also accepts an object with a `mappings` array, as in the repository's `operation-mapping.v1.json`. Its entries can use `operation_id` instead of `canonical_operation_id`, `baseline_spans` or `csharp_spans` instead of `baseline_span_names`, `candidate_spans` or `rust_spans` instead of `candidate_span_names`, and an optional `cardinality` and `description`.
+
+4. **Capture traces from both versions under the same workload.**
+
+   Run the same workload against each version and export the traces. Keep the hardware, data, and concurrency the same, so the only difference is the code.
+
+5. **Import both runs with the same workload ID.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json \
+     --run migrate-baseline --source-revision csharp-main --workload-id order-replay-v1
+
+   sc import ./fixtures/migration/traces/rust-order-gold.otlp.json \
+     --run migrate-candidate --source-revision rust-pr-42 --workload-id order-replay-v1
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json `
+     --run migrate-baseline --source-revision csharp-main --workload-id order-replay-v1
+
+   sc import ./fixtures/migration/traces/rust-order-gold.otlp.json `
+     --run migrate-candidate --source-revision rust-pr-42 --workload-id order-replay-v1
+   ```
+
+   </TabItem>
+   </Tabs>
+
+6. **Compare with the mapping.**
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc compare \
+     --baseline migrate-baseline \
+     --candidate migrate-candidate \
+     --mapping ./fixtures/migration/operation-mapping.v1.json \
+     > migration-diff.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc compare `
+     --baseline migrate-baseline `
+     --candidate migrate-candidate `
+     --mapping ./fixtures/migration/operation-mapping.v1.json `
+     | Out-File -Encoding utf8NoBOM migration-diff.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   The report echoes the mapping it used, with the cardinality folded into the notes:
+
+   ```json
+   {
+     "canonical_operation_id": "order.payment",
+     "baseline_span_names": ["Payment.Authorize"],
+     "candidate_span_names": ["payment.authorize", "payment.limit_check"],
+     "mapping_notes": "[1:N] Parallel payment authorization; Rust decomposes authorization into an outer span and a dedicated limit-check child span under the same canonical operation ID."
+   }
+   ```
+
+7. **Check that nothing is left over.**
+
+   Before you look at latency, confirm that `unmatched_baseline_operations` and `unmatched_candidate_operations` are empty and that `warnings` has no `UNMATCHED_*` or `CANDIDATE_ERROR_RATE_INCREASED` entries. An unmatched hot path or an extra error means the rewrite does not behave like the original yet. For the sample traces all five operations are `matched` and there are no warnings.
+
+8. **Read the latency result and share it.**
+
+   For the sample, end-to-end p50 drops from 25.6 ms (C#) to 21.1 ms (Rust), and the bottleneck in both is `order.inventory`. See [Compare two releases](/SystemCircuit/guides/compare-releases/) for how to read every field. Then produce a report reviewers can open offline:
+
+   ```bash
+   sc view --run migrate-baseline --compare ./migration-diff.json --out ./migration-report.html
+   ```
+
+9. **Confirm with a controlled experiment.**
+
+   A comparison of recorded traces is observational. Before you cut over, run a parity-gated A/B experiment in an isolated environment with `sc experiment plan <manifest>` and `sc experiment run <manifest>`. The default policy allows only the `local`, `ci`, and `staging-isolated` environments, requires a behavioral parity check, and needs at least 5 repeats per arm. See [Experiments](/SystemCircuit/learn/experiments/).
+
+</Steps>
+
+<Aside type="tip">
+Pick canonical IDs that describe the business step, not the code (`order.payment`, not `PaymentController.Authorize`). They then survive the next rewrite too, and you can reuse the same mapping across releases.
+</Aside>
+
+## Expected result
+
+`migration-diff.json` lists every canonical operation as `matched`, has no unmatched operations or error-rate warnings, and shows the latency change per operation and end to end.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `UNMATCHED_BASELINE_OPERATION` for an operation you mapped | The span names in the mapping do not match the names in the trace exactly. Check spelling and case in `sc graph` output. |
+| `mapping entry must define 'canonical_operation_id' or 'operation_id'` | An entry has no operation ID. |
+| `mapping field 'baseline_span_names' must be an array of strings` | A span-name field is a string instead of an array. Wrap it in `[...]`. |
+| `operation mapping JSON must be an array or an object with 'mappings'` | The file has another top-level shape. |
+| `COMPARISON_WORKLOAD_MISMATCH` | The runs were imported with different `--workload-id` values. |
+| The candidate looks faster but has more errors | Check for `CANDIDATE_ERROR_RATE_INCREASED`. Failing requests often return early and look fast. |
+
+## Next
+
+- [Gate regressions in CI](/SystemCircuit/guides/ci-regression-gate/)
+- [Instrument with the SDKs](/SystemCircuit/guides/instrument-with-sdks/)
+- [Experiments](/SystemCircuit/learn/experiments/)

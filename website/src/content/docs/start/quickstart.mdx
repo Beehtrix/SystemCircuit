@@ -1,0 +1,279 @@
+---
+title: Quickstart
+description: Import a sample trace, find its critical path and slack, run two what-if simulations, and compare a C# and a Rust run, all locally.
+---
+
+import { Steps, Tabs, TabItem, Aside } from '@astrojs/starlight/components';
+
+This walkthrough uses the sample traces in the repository's [`fixtures/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/fixtures) folder. Everything runs locally and offline. It takes about five minutes.
+
+All `sc` commands print deterministic JSON to standard output, print errors to standard error, and exit with a nonzero code when validation or integrity checks fail. The outputs below are real, trimmed where marked.
+
+## Before you start
+
+You need:
+
+- The `sc` binary on your `PATH`. See [Installation](/SystemCircuit/start/installation/).
+- A clone of the repository, for the sample traces:
+
+  ```bash
+  git clone https://github.com/Manish0Jha/SystemCircuit.git
+  cd SystemCircuit
+  ```
+
+Run every command below from the repository root. By default `sc` stores runs under `.systemcircuit/runs` in the current directory. Add `--store <dir>` to any command to use a different directory.
+
+<Aside type="note">
+On Windows, use PowerShell 7 or later. The commands that save JSON to a file use `Out-File -Encoding utf8NoBOM`, because `sc` rejects files that start with a byte-order mark.
+</Aside>
+
+## Walkthrough
+
+<Steps>
+
+1. **Import the worked example.**
+
+   [`worked_example.json`](https://github.com/Manish0Jha/SystemCircuit/blob/main/fixtures/synthetic/worked_example.json) is a 100 ms request: a 10 ms setup step, two parallel branches (`branch_a` at 70 ms and `branch_b` at 40 ms), and a 20 ms join step that waits for both.
+
+   ```text
+   time (ms)       0    10                        80        100
+   root_setup      [====]
+   branch_a             [=========================]
+   branch_b             [==============]
+   root_join_final                                [=========]
+   ```
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc import ./fixtures/synthetic/worked_example.json \
+     --run worked-example \
+     --source-revision demo-v1 \
+     --workload-id worked-example-v1
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc import ./fixtures/synthetic/worked_example.json `
+     --run worked-example `
+     --source-revision demo-v1 `
+     --workload-id worked-example-v1
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   The output lists every stored artifact with its SHA-256 digest, plus any warnings. This trace is clean, so `warnings` is empty:
+
+   ```json
+   {
+     "manifest_artifacts": {
+       "analysis/00000000000000000000000000000001.attribution.json": "59e829f0...",
+       "analysis/00000000000000000000000000000001.path.json": "2c760f9d...",
+       "graphs/00000000000000000000000000000001.json": "a5cb85c0...",
+       "traces/input.json": "a47697ce..."
+     },
+     "run_id": "worked-example",
+     "schema_version": "1.0.0",
+     "source_revision": "demo-v1",
+     "trace_ids": ["00000000000000000000000000000001"],
+     "warnings": [],
+     "workload_id": "worked-example-v1"
+   }
+   ```
+
+   Run IDs must be unique within a store. Importing a second time with the same `--run` fails with `run already exists`.
+
+2. **Find the critical path and slack.**
+
+   ```bash
+   sc graph --run worked-example
+   ```
+
+   The output has three parts: `graph` (the nodes and typed edges), `critical_path`, and `attribution`. Trimmed to the interesting fields:
+
+   ```json
+   {
+     "critical_path": {
+       "critical_path_duration_ns": 100000000,
+       "critical_path_node_ids": ["root_setup", "branch_a", "root_join_final"],
+       "completeness": "complete",
+       "clock_quality": "monotonic_local",
+       "is_lower_bound_only": false,
+       "has_critical_path_ties": false,
+       "node_timings": {
+         "branch_a": { "exclusive_duration_ns": 70000000, "slack_ns": 0,        "is_critical": true },
+         "branch_b": { "exclusive_duration_ns": 40000000, "slack_ns": 30000000, "is_critical": false },
+         "root_join_final": { "exclusive_duration_ns": 20000000, "slack_ns": 0, "is_critical": true },
+         "root_setup": { "exclusive_duration_ns": 10000000, "slack_ns": 0,      "is_critical": true }
+       }
+     },
+     "attribution": {
+       "total_exclusive_ns": 140000000,
+       "critical_path_duration_ns": 100000000
+     }
+   }
+   ```
+
+   The critical path is setup, `branch_a`, join: 10 + 70 + 20 = 100 ms. `branch_b` has 30 ms of slack: it could take up to 30 ms longer without changing the end-to-end time. The attribution totals 140 ms of work done, of which 100 ms is on the critical path. Nothing is counted twice. See [Critical path and slack](/SystemCircuit/learn/critical-path/) for how these numbers are computed.
+
+3. **Simulate speeding up the branch with slack.**
+
+   What if you made `branch_b` four times faster, from 40 ms to 10 ms?
+
+   ```bash
+   sc simulate --run worked-example --node branch_b --duration-ms 10
+   ```
+
+   Trimmed output:
+
+   ```json
+   {
+     "baseline_critical_path_ns": 100000000,
+     "simulated_critical_path_ns": 100000000,
+     "predicted_savings_ns": 0,
+     "path_switched": false,
+     "provenance": "SIMULATED",
+     "warnings": [{ "code": "SIMULATION_ZERO_SAVINGS", "node_ids": ["branch_b"] }]
+   }
+   ```
+
+   Zero savings. `branch_b` was never on the critical path.
+
+4. **Simulate speeding up the critical branch.**
+
+   Now cut `branch_a` from 70 ms to 30 ms and save the result for later:
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc simulate --run worked-example --node branch_a --duration-ms 30 > simulation.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc simulate --run worked-example --node branch_a --duration-ms 30 | Out-File -Encoding utf8NoBOM simulation.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   Trimmed contents of `simulation.json`:
+
+   ```json
+   {
+     "baseline_critical_path_ns": 100000000,
+     "simulated_critical_path_ns": 70000000,
+     "predicted_savings_ns": 30000000,
+     "path_switched": true,
+     "baseline_critical_nodes": ["root_setup", "branch_a", "root_join_final"],
+     "simulated_critical_nodes": ["root_setup", "branch_b", "root_join_final"],
+     "provenance": "SIMULATED",
+     "warnings": [{ "code": "SIMULATION_PATH_SWITCHED" }]
+   }
+   ```
+
+   You removed 40 ms from `branch_a` but saved only 30 ms: once `branch_a` drops below 40 ms, `branch_b` becomes the bottleneck. `path_switched: true` tells you so. The result also carries an `assumptions` list, because a simulation holds the graph, load, and contention fixed. See [What-if simulation](/SystemCircuit/learn/simulation/).
+
+5. **Compare a C# run with a Rust run.**
+
+   The `fixtures/migration/traces/` folder holds one OTLP/JSON trace from a synthetic C# ASP.NET Core order service and one from a Rust Axum port. The span names differ, so the comparison uses a mapping file that assigns both sides to canonical operation IDs.
+
+   <Tabs syncKey="shell">
+   <TabItem label="Bash">
+
+   ```bash
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json \
+     --run order-csharp-baseline --source-revision csharp-v1 --workload-id synthetic-order-v1
+   sc import ./fixtures/migration/traces/rust-order-gold.otlp.json \
+     --run order-rust-candidate --source-revision rust-v1 --workload-id synthetic-order-v1
+
+   sc compare \
+     --baseline order-csharp-baseline \
+     --candidate order-rust-candidate \
+     --mapping ./fixtures/migration/operation-mapping.v1.json \
+     > comparison.json
+   ```
+
+   </TabItem>
+   <TabItem label="PowerShell">
+
+   ```powershell
+   sc import ./fixtures/migration/traces/csharp-order-gold.otlp.json `
+     --run order-csharp-baseline --source-revision csharp-v1 --workload-id synthetic-order-v1
+   sc import ./fixtures/migration/traces/rust-order-gold.otlp.json `
+     --run order-rust-candidate --source-revision rust-v1 --workload-id synthetic-order-v1
+
+   sc compare `
+     --baseline order-csharp-baseline `
+     --candidate order-rust-candidate `
+     --mapping ./fixtures/migration/operation-mapping.v1.json `
+     | Out-File -Encoding utf8NoBOM comparison.json
+   ```
+
+   </TabItem>
+   </Tabs>
+
+   Trimmed contents of `comparison.json`:
+
+   ```json
+   {
+     "matched_success_baseline":  { "p50_ns": 25618600, "p95_ns": 25618600, "sample_count": 1 },
+     "matched_success_candidate": { "p50_ns": 21125100, "p95_ns": 21125100, "sample_count": 1 },
+     "operation_comparisons": [
+       { "canonical_operation_id": "order.inventory", "status": "matched", "delta_p50_ns": -3180700 },
+       { "canonical_operation_id": "order.payment",   "status": "matched", "delta_p50_ns": -2393800 },
+       { "canonical_operation_id": "order.validate",  "status": "matched", "delta_p50_ns": 12300 }
+     ],
+     "unmatched_baseline_operations": [],
+     "unmatched_candidate_operations": [],
+     "warnings": [],
+     "provenance": "DERIVED"
+   }
+   ```
+
+   Each run holds a single trace, so every distribution has `sample_count: 1`. With real workloads you import many traces per run. `order.payment` is a 1:N mapping: one C# span (`Payment.Authorize`) maps to two Rust spans (`payment.authorize` and `payment.limit_check`). See [Comparing runs](/SystemCircuit/learn/comparing-runs/).
+
+6. **Open the results in a browser.**
+
+   `sc view` writes one self-contained HTML file with no external scripts. You can attach it to a pull request or an incident.
+
+   ```bash
+   sc view --run worked-example --simulation ./simulation.json --out ./worked-example-explorer.html
+   ```
+
+   ```json
+   {"bytes_written":22508,"is_lower_bound_only":false,"output_path":"./worked-example-explorer.html","run_id":"worked-example","schema_version":"1.0.0","trace_id":"00000000000000000000000000000001","warning_count":0}
+   ```
+
+   To embed the C# and Rust comparison instead, run `sc view --run order-csharp-baseline --compare ./comparison.json --out ./order-compare.html`.
+
+</Steps>
+
+## Try a vendor export
+
+The repository includes synthetic exports for seven vendors under `fixtures/synthetic/vendors/`. Import one with `--format`, then inspect it the same way:
+
+```bash
+sc import ./fixtures/synthetic/vendors/datadog.json --format datadog --run vendor-datadog-demo
+sc graph --run vendor-datadog-demo
+```
+
+Valid `--format` values are `auto` (the default), `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`, `splunk`, and `chronicle`. See [Vendor imports](/SystemCircuit/guides/vendor-imports/).
+
+## Clean up
+
+Delete the `.systemcircuit` folder and the files you created (`simulation.json`, `comparison.json`, and the HTML files) when you are done.
+
+## Next steps
+
+- [Core concepts](/SystemCircuit/learn/concepts/): the graph model, exclusive time, and evidence labels.
+- [Import traces](/SystemCircuit/guides/import-traces/): bring in your own OTLP data.
+- [Compare releases](/SystemCircuit/guides/compare-releases/): compare two builds of your own service.
+- [Web explorer](/SystemCircuit/guides/web-explorer/): the interactive React explorer that reads from `sc serve`.

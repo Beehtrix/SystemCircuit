@@ -1,0 +1,181 @@
+---
+title: Deploy on Kubernetes
+description: Install SystemCircuit with the Helm chart in deploy/helm/systemcircuit, from a single replica on a volume to autoscaled replicas on object storage with a worker.
+---
+
+import { Steps, Aside } from '@astrojs/starlight/components';
+
+The chart in [`deploy/helm/systemcircuit/`](https://github.com/Manish0Jha/SystemCircuit/tree/main/deploy/helm/systemcircuit) deploys `sc serve` as a Deployment with a Service, probes on `/v1/health`, a hardened non-root pod, and optionally an HPA, a PodDisruptionBudget, an Ingress, and an `sc worker` Deployment. Every value maps to an `sc serve` or `sc worker` flag or to a Kubernetes resource.
+
+<Aside type="caution" title="Verification status">
+The chart passes `helm lint` and a matrix of `helm template` renders in CI, including checks that the guard rules below refuse bad combinations. It has not been installed on a real cluster yet. The cloud storage and event bus backends it configures are verified only against local emulators. See [Status](/SystemCircuit/operate/status/).
+</Aside>
+
+## Before you start
+
+You need:
+
+- A Kubernetes cluster, `kubectl`, and Helm 3.
+- A clone of the repository (the chart is not published to a chart repository).
+- A container image the cluster can pull. The chart defaults to `ghcr.io/manish0jha/systemcircuit` with the chart's app version (`0.1.0-alpha.0`) as the tag. That image is pushed only by the release workflow on version tags, and no public image could be confirmed when this page was written, so build and push your own: see [Run in Docker](/SystemCircuit/guides/docker/).
+- For more than one replica or a worker: a bucket and an identity for it. See [Use cloud storage](/SystemCircuit/guides/cloud-storage/).
+
+## Guard rules
+
+The chart refuses to render configurations that cannot work. These checks run in `helm template`, `helm install`, and `helm upgrade`:
+
+| Configuration | Result |
+| --- | --- |
+| `auth.provider: none` | Refused. Pods must bind a non-loopback address, which `sc serve` allows only with authentication. Use `bearer` or `oidc`. |
+| `auth.provider: bearer` without `auth.bearer.existingSecret` or `auth.bearer.keysJson` | Refused. Set exactly one of them. |
+| `auth.provider: oidc` with an `http://` issuer | Refused, unless the host is loopback. Use `https://`. |
+| `storage.provider: local` with `replicaCount` above 1 or `autoscaling.enabled: true` | Refused. The local store is one ReadWriteOnce volume. |
+| `storage.provider: local` with `worker.enabled: true` | Refused. The worker runs in its own pod and cannot share the volume. |
+| `worker.enabled: true` with `eventBus.provider` `in_memory` or `azure_event_grid` and no `worker.from` | Refused. There is no pull-based source to read. |
+| Kafka or Event Hubs ingest with `worker.replicaCount` above 1 | Refused. The worker tracks partition offsets itself in the run store, so every replica would read every partition. |
+| Worker `--from` and `--events` resolving to the same destination | Refused, so the worker cannot consume its own lifecycle events. |
+
+## Steps
+
+<Steps>
+
+1. **Create the API keys Secret.**
+
+   Write a keys file with SHA-256 digests only, as described in [Secure the server](/SystemCircuit/guides/secure-the-server/), then:
+
+   ```bash
+   kubectl create namespace systemcircuit
+   kubectl -n systemcircuit create secret generic systemcircuit-api-keys --from-file=keys.json=./keys.json
+   ```
+
+   The chart mounts the Secret's `keys.json` key (change it with `auth.bearer.secretKey`) at `/etc/systemcircuit/api-keys/keys.json`. Skip this step if you use OIDC.
+
+2. **Write a values file.**
+
+   For a single replica on a persistent volume:
+
+   ```yaml title="values-single.yaml"
+   image:
+     repository: registry.example.com/platform/systemcircuit
+     tag: "0.1.0-alpha.0"
+
+   auth:
+     provider: bearer
+     bearer:
+       existingSecret: systemcircuit-api-keys
+
+   # storage.provider defaults to "local": a 50Gi ReadWriteOnce PVC mounted at /data/runs.
+   ```
+
+   For autoscaled replicas on S3 with a NATS JetStream ingest worker and OIDC:
+
+   ```yaml title="values-aws.yaml"
+   image:
+     repository: registry.example.com/platform/systemcircuit
+     tag: "0.1.0-alpha.0"
+
+   serviceAccount:
+     annotations:
+       eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/systemcircuit
+
+   storage:
+     provider: aws_s3
+     aws_s3:
+       bucket: my-runs-bucket
+       region: eu-west-1
+       prefix: systemcircuit/runs
+
+   eventBus:
+     provider: nats
+     nats:
+       host: nats.nats.svc.cluster.local:4222
+       subject: systemcircuit.events               # lifecycle events (--events)
+       ingestSubject: systemcircuit.traces.ingest  # telemetry the worker reads (--from)
+
+   worker:
+     enabled: true
+     tenant: team-a
+
+   autoscaling:
+     enabled: true
+     minReplicas: 3
+     maxReplicas: 40
+
+   auth:
+     provider: oidc
+     oidc:
+       issuerUrl: https://login.example.com/realms/platform
+       audience: systemcircuit-api
+
+   rateLimit:
+     rps: 2000
+     burst: 4000
+   ```
+
+   The NATS server must run with JetStream enabled. Other providers follow the same pattern: `storage.provider` is one of `local`, `aws_s3`, `s3_compatible`, `azure_blob`, or `gcp_gcs`; `eventBus.provider` is one of `in_memory`, `nats`, `kafka`, `azure_event_hubs`, `azure_event_grid`, `aws_sqs`, or `gcp_pubsub`. Each provider has an `existingSecret` value whose keys are loaded as environment variables, for when workload identity is not available. See the [Helm values reference](/SystemCircuit/reference/helm-values/).
+
+3. **Render the chart and read the result.**
+
+   ```bash
+   helm lint ./deploy/helm/systemcircuit -f values-aws.yaml
+   helm template sc ./deploy/helm/systemcircuit -n systemcircuit -f values-aws.yaml > rendered.yaml
+   ```
+
+   Check the `args` of both Deployments in `rendered.yaml`. For the values above, the server gets `--store s3://my-runs-bucket/systemcircuit/runs?region=eu-west-1` and `--events nats://nats.nats.svc.cluster.local:4222/systemcircuit.events`, and the worker gets `--from nats://nats.nats.svc.cluster.local:4222/systemcircuit.traces.ingest`.
+
+4. **Install.**
+
+   ```bash
+   helm install sc ./deploy/helm/systemcircuit -n systemcircuit -f values-aws.yaml
+   ```
+
+   The release notes print the store URI, the events URI, the auth mode, and, if enabled, the worker's ingest URI.
+
+5. **Check that the server answers.**
+
+   With the release name `sc`, the Service is called `sc-systemcircuit` and listens on port 80:
+
+   ```bash
+   kubectl -n systemcircuit port-forward svc/sc-systemcircuit 8090:80
+   curl -sf http://127.0.0.1:8090/v1/health
+   ```
+
+   Then call a protected endpoint with a key or token, for example `GET /v1/runs`.
+
+6. **Expose it (optional).**
+
+   Set `ingress.enabled: true` with your `className`, `hosts`, and `tls`. Terminate TLS at the ingress: `sc serve` speaks plain HTTP, and bearer tokens must not cross the network unencrypted.
+
+</Steps>
+
+## What the pods look like
+
+- Run as UID and GID `10001`, non-root, with a read-only root filesystem, all capabilities dropped, and the `RuntimeDefault` seccomp profile. `/tmp` is an `emptyDir`.
+- Liveness and readiness probes call `GET /v1/health`, which needs no credentials.
+- A PodDisruptionBudget (`minAvailable: 1`) is rendered only when more than one replica is guaranteed.
+- The HPA scales on CPU (65%) and memory (75%) by default, between `autoscaling.minReplicas` and `autoscaling.maxReplicas`.
+
+## Expected result
+
+`helm install` succeeds, the server pods become ready, and `/v1/health` answers through the port-forward. With `worker.enabled: true`, a second Deployment named `sc-systemcircuit-worker` runs `sc worker`.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+| --- | --- |
+| `Refusing to render: auth.provider=none is not supported in Kubernetes` | Use `bearer` or `oidc`. |
+| `auth.provider=bearer needs an API keys file` | Set `auth.bearer.existingSecret` or `auth.bearer.keysJson`. |
+| `storage.provider=local is a single ReadWriteOnce volume ...` | Set `replicaCount: 1` and `autoscaling.enabled: false`, or switch to a cloud storage provider. |
+| `worker.enabled=true requires a cloud storage.provider` | The worker needs shared object storage. |
+| `worker.replicaCount=<n> is not supported for Kafka / Event Hubs ingest` | Set `worker.replicaCount: 1`. |
+| `... resolve to the same destination ...` | Give the ingest channel its own name (`eventBus.<provider>.ingest*`) or set `worker.from`. |
+| Pods stay in `ImagePullBackOff` | The image does not exist or is private. Push your own image and set `image.repository`, `image.tag`, and `imagePullSecrets`. |
+| Pods stay in `ContainerCreating` with a missing Secret | Create `auth.bearer.existingSecret` in the release namespace before installing. |
+| `eventBus.aws_sqs.accountId` renders wrong | Quote it in YAML (`"012345678901"`) so leading zeros survive, or use `--set-string`. |
+| An OpenTelemetry Collector cannot reach the Service | The Service listens on `service.port` (80 by default), not 8090. |
+
+## Next
+
+- [Ingest from a message bus](/SystemCircuit/guides/worker-and-event-buses/)
+- [Helm values reference](/SystemCircuit/reference/helm-values/)
+- [Security](/SystemCircuit/operate/security/)
