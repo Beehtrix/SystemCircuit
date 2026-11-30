@@ -1,6 +1,6 @@
 # SystemCircuit Production Use Cases & Playbooks
 
-Five concrete engineering playbooks showing how teams use SystemCircuit in real workflows — from single-service language migrations to 100,000 RPS multi-tenant cloud deployments.
+Five concrete engineering playbooks showing how teams use SystemCircuit in real workflows — from single-service language migrations to multi-tenant cloud deployments (100,000 RPS untested design target).
 
 ---
 
@@ -183,18 +183,20 @@ jobs:
 
 ---
 
-## Playbook 5: Running SystemCircuit at 100,000 RPS in a Multi-Tenant Cloud SaaS
+## Playbook 5: Running SystemCircuit in a Multi-Tenant Cloud SaaS (100,000 RPS Untested Design Target)
 
-**Problem**: You operate a multi-tenant Kubernetes fleet emitting 100,000 RPS of traces across AWS, Azure, or GCP. You need causal critical-path attribution for every slow or failing trace without paying to store 100% of healthy traffic.
+> **Verification note**: Bearer/OIDC auth, per-tenant rate limiting, tenant-partitioned storage, Event Grid push, and persistent jobs are verified locally by automated tests. Cloud object-storage (`s3://`, `azblob://`, `gcs://`) and event-bus (`nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`) backends are implemented behind opt-in Cargo features with unit tests locally and emulator integration tests wired in CI (`SC_IT_*`). The **100,000 RPS** OTel Collector gateway config is an **untested design target** and has not been load-tested.
+
+**Problem**: You operate a multi-tenant Kubernetes fleet emitting high-volume OTLP traces across AWS, Azure, or GCP. You need causal critical-path attribution for every slow or failing trace without paying to store 100% of healthy traffic.
 
 ```mermaid
 flowchart TD
-    Fleet["Application Fleet (100,000 RPS OTLP)"]
+    Fleet["Application Fleet (100,000 RPS design target)"]
     T1["Tier 1: Trace-ID Consistent-Hash OTel Collectors"]
     T2["Tier 2: Tail-Sampling OTel Gateway<br/>100% errors | 100% >250ms | 100% canary | 1% baseline<br/>+ PII scrub + 4k-8k span Protobuf+Gzip micro-batches"]
-    SC["SystemCircuit Cluster (HPA 3..40 replicas)<br/>/v1/traces + OIDC/Bearer Tenant Auth"]
-    OBJ["Object Storage SPI<br/>(AWS S3 / Azure Blob / GCP GCS / MinIO)"]
-    BUS["Event Bus SPI (CloudEvents v1.0)<br/>(Kafka / Azure Event Hubs / Event Grid / SQS / PubSub)"]
+    SC["SystemCircuit Cluster (HPA 3..40 replicas)<br/>/v1/traces + Bearer/OIDC Tenant Auth + Rate Limiter"]
+    OBJ["Object Storage SPI (opt-in features)<br/>(AWS S3 / Azure Blob / GCP GCS / MinIO)"]
+    BUS["Event Bus SPI (CloudEvents v1.0, opt-in features)<br/>(NATS / Kafka / Event Hubs / Event Grid / SQS / PubSub)"]
     VEND["Optional Fan-Out<br/>(Datadog / Elastic / Grafana / Kusto / Splunk)"]
 
     Fleet --> T1 --> T2
@@ -205,8 +207,8 @@ flowchart TD
 ```
 
 ### Deployment References in This Repo
-- **OTel Collector 100k RPS Gateway Config**: [`deploy/otel-collector/multi-vendor-100k-rps.yaml`](../deploy/otel-collector/multi-vendor-100k-rps.yaml)
-- **Kubernetes Helm Chart & Cloud SPI Values**: [`deploy/helm/systemcircuit/values.yaml`](../deploy/helm/systemcircuit/values.yaml)
-- **Container Image**: [`Dockerfile`](../Dockerfile)
-- **Full SPI & Cloud Configuration Guide**: [PLUGINS-AND-CLOUD-SCALE.md](PLUGINS-AND-CLOUD-SCALE.md)
+- **OTel Collector Gateway Config (100k RPS untested design target)**: [`deploy/otel-collector/multi-vendor-100k-rps.yaml`](../deploy/otel-collector/multi-vendor-100k-rps.yaml)
+- **Kubernetes Helm Chart & Templates**: [`deploy/helm/systemcircuit/`](../deploy/helm/systemcircuit/) (`values.yaml` + `templates/`, fail-closed non-loopback auth enforced)
+- **Container Image**: [`Dockerfile`](../Dockerfile) (`ARG CARGO_FEATURES="cloud-storage,oidc,nats"`)
+- **Full SPI, Feature & CLI Configuration Guide**: [PLUGINS-AND-CLOUD-SCALE.md](PLUGINS-AND-CLOUD-SCALE.md)
 - **Multi-Tenant Security & Rate-Limiting Checklist**: [SECURITY-AND-LIMITS.md](SECURITY-AND-LIMITS.md)

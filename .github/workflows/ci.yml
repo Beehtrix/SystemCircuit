@@ -28,6 +28,159 @@ jobs:
       - name: Run tests
         run: cargo test --workspace
 
+  rust-all-features:
+    name: Rust clippy and tests (all features)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: all-features
+      - name: Run clippy (--all-features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Run tests (--all-features)
+        run: cargo test --workspace --all-features
+
+  cloud-integration:
+    name: Cloud storage & event bus emulator integration tests
+    runs-on: ubuntu-latest
+    services:
+      minio:
+        image: minio/minio:latest
+        ports:
+          - 9000:9000
+        env:
+          MINIO_ROOT_USER: minioadmin
+          MINIO_ROOT_PASSWORD: minioadmin
+      azurite:
+        image: mcr.microsoft.com/azure-storage/azurite:latest
+        ports:
+          - 10000:10000
+      fake-gcs:
+        image: fsouza/fake-gcs-server:latest
+        ports:
+          - 4443:4443
+      nats:
+        image: nats:2-alpine
+        ports:
+          - 4222:4222
+      redpanda:
+        image: redpandadata/redpanda:latest
+        ports:
+          - 9092:9092
+      localstack:
+        image: localstack/localstack:latest
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: sqs
+          AWS_DEFAULT_REGION: us-east-1
+      pubsub:
+        image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+        ports:
+          - 8085:8085
+    env:
+      SC_IT_MINIO: "1"
+      SC_IT_MINIO_ENDPOINT: "http://127.0.0.1:9000"
+      SC_IT_MINIO_BUCKET: "systemcircuit-test"
+      AWS_ACCESS_KEY_ID: "minioadmin"
+      AWS_SECRET_ACCESS_KEY: "minioadmin"
+      AWS_DEFAULT_REGION: "us-east-1"
+      AWS_ENDPOINT_URL: "http://127.0.0.1:4566"
+      SC_IT_AZURITE: "1"
+      SC_IT_AZURITE_ENDPOINT: "http://127.0.0.1:10000/devstoreaccount1"
+      SC_IT_AZURITE_CONTAINER: "systemcircuit-test"
+      SC_IT_GCS: "1"
+      STORAGE_EMULATOR_HOST: "http://127.0.0.1:4443"
+      SC_IT_GCS_BUCKET: "systemcircuit-test"
+      SC_IT_NATS: "1"
+      SC_IT_NATS_URL: "127.0.0.1:4222"
+      SC_IT_KAFKA: "1"
+      SC_IT_KAFKA_BROKER: "127.0.0.1:9092"
+      SC_IT_SQS: "1"
+      SC_IT_SQS_URI: "sqs://us-east-1/000000000000/sc-it-traces"
+      SC_IT_PUBSUB: "1"
+      PUBSUB_EMULATOR_HOST: "127.0.0.1:8085"
+      SC_IT_PUBSUB_URI: "pubsub://sc-it-project/sc-it-traces/sc-it-sub"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: all-features
+      - name: Provision emulator buckets, queues, and topics
+        shell: bash
+        run: |
+          # Create GCS test bucket on fake-gcs-server
+          curl -sf -X POST "http://127.0.0.1:4443/storage/v1/b" \
+            -H "Content-Type: application/json" \
+            -d '{"name":"systemcircuit-test"}' || true
+          # Create LocalStack SQS queue
+          curl -sf "http://127.0.0.1:4566/?Action=CreateQueue&QueueName=sc-it-traces" || true
+          # Create GCP Pub/Sub topic and subscription on emulator
+          curl -sf -X PUT "http://127.0.0.1:8085/v1/projects/sc-it-project/topics/sc-it-traces" || true
+          curl -sf -X PUT "http://127.0.0.1:8085/v1/projects/sc-it-project/subscriptions/sc-it-sub" \
+            -H "Content-Type: application/json" \
+            -d '{"topic":"projects/sc-it-project/topics/sc-it-traces"}' || true
+      - name: Run cloud storage & event bus integration tests
+        run: cargo test --workspace --all-features --test cloud_object_store_it --test event_buses_it -- --nocapture
+
+  helm-lint:
+    name: Helm chart lint and template matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint Helm chart
+        run: helm lint deploy/helm/systemcircuit
+      - name: Render provider combinations
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm template sc-local deploy/helm/systemcircuit \
+            --set storage.provider=local \
+            --set auth.provider=bearer >/dev/null
+
+          helm template sc-aws deploy/helm/systemcircuit \
+            --set storage.provider=aws_s3 \
+            --set storage.aws_s3.bucket=sc-ci-runs \
+            --set eventBus.provider=nats \
+            --set worker.enabled=true \
+            --set auth.provider=oidc \
+            --set auth.oidc.issuerUrl=https://issuer.example.com \
+            --set auth.oidc.audience=systemcircuit-api >/dev/null
+
+          helm template sc-azure deploy/helm/systemcircuit \
+            --set storage.provider=azure_blob \
+            --set storage.azure_blob.storageAccount=scciaccount \
+            --set eventBus.provider=azure_event_hubs \
+            --set eventBus.azure_event_hubs.namespace=scci-ns \
+            --set worker.enabled=true \
+            --set auth.provider=bearer >/dev/null
+
+          helm template sc-gcp deploy/helm/systemcircuit \
+            --set storage.provider=gcp_gcs \
+            --set storage.gcp_gcs.bucket=sc-ci-gcs \
+            --set eventBus.provider=gcp_pubsub \
+            --set eventBus.gcp_pubsub.projectId=sc-ci-proj \
+            --set worker.enabled=true \
+            --set auth.provider=oidc \
+            --set auth.oidc.issuerUrl=https://issuer.example.com \
+            --set auth.oidc.audience=systemcircuit-api >/dev/null
+      - name: Verify fail-closed rendering (allowNonLoopback=true + auth.provider=none)
+        shell: bash
+        run: |
+          if helm template sc-insecure deploy/helm/systemcircuit \
+            --set server.allowNonLoopback=true \
+            --set auth.provider=none >/dev/null 2>&1; then
+            echo "ERROR: Helm chart allowed server.allowNonLoopback=true with auth.provider=none"
+            exit 1
+          fi
+          echo "Verified: allowNonLoopback=true + auth.provider=none fails rendering."
+
   supply-chain:
     name: Supply-chain license, advisory, and SBOM gate
     runs-on: ubuntu-latest

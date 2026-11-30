@@ -25,6 +25,10 @@ servers:
   - url: http://127.0.0.1:8090
     description: Default localhost-only SystemCircuit server (no public listener by default)
 
+security:
+  - bearerAuth: []
+  - oidcAuth: []
+
 tags:
   - name: Health
     description: Server liveness and contract schema version.
@@ -45,6 +49,8 @@ paths:
       operationId: getHealth
       tags: [Health]
       summary: Server health and contract schema version
+      description: Explicitly unauthenticated liveness/readiness probe endpoint.
+      security: []
       responses:
         '200':
           description: Server is healthy.
@@ -57,8 +63,8 @@ paths:
     get:
       operationId: listRuns
       tags: [Runs]
-      summary: List valid run identifiers in the local run store
-      description: Returns a deterministically sorted list of verified run IDs.
+      summary: List valid run identifiers in the tenant-scoped run store
+      description: Returns a deterministically sorted list of verified run IDs for the authenticated tenant.
       responses:
         '200':
           description: Deterministically sorted run identifiers.
@@ -68,6 +74,10 @@ paths:
                 $ref: '#/components/schemas/ListRunsResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/runs/{run_id}/manifest:
     get:
@@ -85,8 +95,12 @@ paths:
                 $ref: '#/components/schemas/RunManifest'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/runs/{run_id}/graphs/{trace_id}:
     get:
@@ -105,10 +119,14 @@ paths:
                 $ref: '#/components/schemas/GraphDetailResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/ApiError'
         '422':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/comparisons:
     post:
@@ -134,10 +152,14 @@ paths:
                 $ref: './comparison-report.v1.schema.json'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/ApiError'
         '422':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/simulations:
     post:
@@ -163,12 +185,16 @@ paths:
                 $ref: '#/components/schemas/SimulationResult'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/ApiError'
         '413':
           $ref: '#/components/responses/ApiError'
         '422':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/imports:
     post:
@@ -232,8 +258,12 @@ paths:
                 $ref: '#/components/schemas/ImportAcceptedResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '413':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/events/cloudevents:
     post:
@@ -278,8 +308,12 @@ paths:
                 $ref: '#/components/schemas/CloudEventAcceptedResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '413':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/plugins:
     get:
@@ -294,6 +328,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PluginsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/jobs/{job_id}:
     get:
@@ -311,8 +349,12 @@ paths:
                 $ref: '#/components/schemas/ImportJob'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/evidence/{run_id}:
     get:
@@ -333,10 +375,14 @@ paths:
                 $ref: '#/components/schemas/EvidenceResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/ApiError'
         '409':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/experiments/plans:
     post:
@@ -360,6 +406,10 @@ paths:
                 $ref: '#/components/schemas/ExperimentPlanResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/experiments/{experiment_id}/execute:
     post:
@@ -388,10 +438,14 @@ paths:
                 $ref: '#/components/schemas/ExperimentExecuteResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ApiError'
         '413':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/traces:
     post:
@@ -402,7 +456,7 @@ paths:
         Accepts standard OpenTelemetry OTLP/HTTP `ExportTraceServiceRequest` payloads
         (`application/json` or `application/x-protobuf`, raw or gzip-compressed), enforces
         `IngestLimits` including bounded gzip decompression-ratio caps, builds execution graphs
-        and analysis, and persists the run into `LocalRunStore`.
+        and analysis, and persists the run into the configured tenant-scoped run store.
       parameters:
         - name: X-SystemCircuit-Run-Id
           in: header
@@ -436,10 +490,31 @@ paths:
                 $ref: '#/components/schemas/OtlpTraceResponse'
         '400':
           $ref: '#/components/responses/ApiError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '413':
           $ref: '#/components/responses/ApiError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Static API key authentication (`sc serve --auth bearer --api-keys-file <PATH>`).
+        Server stores only SHA-256 hashes of API keys and compares them in constant time
+        to resolve `TenantContext { tenant_id, subject, scopes }`.
+    oidcAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        OpenID Connect / JWT authentication (`sc serve --auth oidc --oidc-issuer <URL> --oidc-audience <AUD>`,
+        requires Cargo feature `oidc`). Validates RS256/ES256 signatures via OIDC Discovery + JWKS
+        with TTL caching and refresh-on-unknown-`kid`, plus `iss`, `aud`, `exp`, `nbf`, and tenant claim mapping.
+
   parameters:
     RunId:
       name: run_id
@@ -485,6 +560,31 @@ components:
   responses:
     ApiError:
       description: Typed SystemCircuit API error envelope.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorBody'
+    Unauthorized:
+      description: Missing, invalid, or expired authentication credentials (`UNAUTHORIZED`).
+      headers:
+        WWW-Authenticate:
+          description: Authentication challenge scheme (`Bearer`).
+          schema:
+            type: string
+            example: Bearer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorBody'
+    RateLimited:
+      description: Per-tenant token-bucket rate limit exceeded (`RATE_LIMITED`).
+      headers:
+        Retry-After:
+          description: Minimum number of seconds the caller should wait before retrying.
+          schema:
+            type: integer
+            minimum: 1
+            example: 1
       content:
         application/json:
           schema:
@@ -927,3 +1027,5 @@ components:
             - LIMIT_EXCEEDED
             - SERIALIZATION_ERROR
             - PERMISSION_DENIED
+            - UNAUTHORIZED
+            - RATE_LIMITED

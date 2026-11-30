@@ -22,29 +22,40 @@
 
 ---
 
-## 7-Language SDK Support
+## Language SDK Helpers
 
-All 7 language SDKs build directly on standard **OpenTelemetry** instrumentation, emit canonical `systemcircuit.*` attributes, and enforce sensitive-key PII guardrails at instrumentation time.
+SystemCircuit ingests standard OpenTelemetry traces, so **no SDK is required** — any OTel-instrumented service works. The optional helper SDKs are thin wrappers over each language's OpenTelemetry API that emit canonical `systemcircuit.*` attributes and drop sensitive keys at instrumentation time.
 
-| Language | SDK Path | OpenTelemetry Base Library |
-| :--- | :--- | :--- |
-| **Rust** | [`crates/sdk/`](crates/sdk/) | `tracing` / OpenTelemetry (`opentelemetry`) |
-| **C# / .NET** | [`sdk/dotnet/`](sdk/dotnet/) | `System.Diagnostics.ActivitySource` / OpenTelemetry .NET |
-| **TypeScript / Node.js** | [`sdk/node/`](sdk/node/) | `@opentelemetry/api` |
-| **Python** | [`sdk/python/`](sdk/python/) | `opentelemetry-api` |
-| **Go** | [`sdk/go/`](sdk/go/) | `go.opentelemetry.io/otel` |
-| **Java** | [`sdk/java/`](sdk/java/) | `io.opentelemetry:opentelemetry-api` |
-| **C++17** | [`sdk/cpp/`](sdk/cpp/) | `opentelemetry-cpp` |
+| Language | SDK Path | OpenTelemetry Base Library | Maturity |
+| :--- | :--- | :--- | :--- |
+| **Rust** | [`crates/sdk/`](crates/sdk/) | `tracing` | Alpha (tested) |
+| **C# / .NET** | [`sdk/dotnet/`](sdk/dotnet/) | `System.Diagnostics.ActivitySource` | Alpha (tested) |
+| **TypeScript / Node.js** | [`sdk/node/`](sdk/node/) | `@opentelemetry/api` | Alpha (tested) |
+| **Python** | [`sdk/python/`](sdk/python/) | `opentelemetry-api` | Alpha (tested) |
+| **Go** | [`sdk/go/`](sdk/go/) | `go.opentelemetry.io/otel` | Experimental (CI-only) |
+| **Java** | [`sdk/java/`](sdk/java/) | `io.opentelemetry:opentelemetry-api` | Experimental (CI-only) |
+| **C++17** | [`sdk/cpp/`](sdk/cpp/) | `opentelemetry-cpp` | Experimental (CI-only) |
 
 ---
 
-## 7-Vendor Telemetry & Multi-Cloud Pluggable Support
+## Telemetry Formats & Extension Points
 
-SystemCircuit is cloud-agnostic and plugs cleanly into existing observability pipelines without duplicating raw log storage (see [docs/PLUGINS-AND-CLOUD-SCALE.md](docs/PLUGINS-AND-CLOUD-SCALE.md)):
+SystemCircuit plugs into existing observability pipelines without duplicating raw log storage (see [docs/PLUGINS-AND-CLOUD-SCALE.md](docs/PLUGINS-AND-CLOUD-SCALE.md)).
 
-- **Telemetry Ingestion & Vendor Log Deep-Links**: Native OTLP/HTTP (Protobuf + Gzip, JSON) ingestion via `/v1/traces` and OTel Collector gateway fan-out (`deploy/otel-collector/multi-vendor-100k-rps.yaml`), with safe external trace/span deep-links to **Datadog**, **Elastic (Kibana)**, **Grafana**, **Google Chronicle**, **New Relic**, **Azure Data Explorer (Kusto)**, and **Splunk**.
-- **Pluggable Object Storage (`ArtifactStore`)**: Local disk (`local`), **AWS S3** (`aws_s3`), **Azure Blob Storage** (`azure_blob`), **Google Cloud Storage** (`gcp_gcs`), and **S3-compatible** stores (MinIO, Ceph RGW, Cloudflare R2).
-- **Pluggable Event Buses & Job Queues (`JobQueue` + CloudEvents v1.0)**: In-memory (`in_memory`), **Apache Kafka** (`kafka`), **Azure Event Hubs** (`azure_event_hubs`), **Azure Event Grid** (`azure_event_grid`), **AWS SQS** (`aws_sqs`), **GCP Pub/Sub** (`gcp_pubsub`), and **NATS JetStream** (`nats`).
+**Verified locally by automated tests:**
+
+- **OTLP ingestion**: OTLP/HTTP (Protobuf + Gzip, JSON) via `POST /v1/traces` and `sc import`.
+- **Vendor trace-export importers** (`sc import --format <vendor>`): **Datadog APM**, **Elastic APM**, **Grafana Tempo** (OTLP/JSON), **New Relic**, **Azure Kusto / App Insights**, **Splunk**, and **Google Chronicle (UDM)** JSON exports. These read exported files; they do not query vendor APIs.
+- **Trace deep-links** from the web explorer back to the same seven vendors' UIs.
+- **Storage & persistent jobs**: local SHA-256 content-addressed run store, tenant-partitioned `TenantScopedStore`, persistent `ImportJob` records surviving restarts, plus `object_store` adapter verified against in-memory and local-FS backends.
+- **Server auth, rate limiting & tenancy**: `sc serve` HTTP v1 API (including CloudEvents v1.0 ingest) with fail-closed non-loopback guards, SHA-256 hashed **Bearer API-key auth** (`--auth bearer`), **OIDC/JWT auth** (`--auth oidc`, feature `oidc`, RS256/ES256 JWKS discovery & rotation tested against a local Axum JWKS server), per-tenant **token-bucket rate limiting** (`429` + `Retry-After`), hard tenant isolation, and **Azure Event Grid** push publishing (tested against a local mock HTTP server).
+
+**Implemented behind opt-in Cargo features (unit-tested locally; live emulator integration tests wired in CI via `SC_IT_*`, not yet executed locally):**
+
+- **Cloud object storage** (`cloud-aws`, `cloud-azure`, `cloud-gcp`, umbrella `cloud-storage`): **AWS S3 / S3-compatible (MinIO/R2/Ceph)**, **Azure Blob**, and **GCS** via `object_store` (`sc serve --store <URI>` and `sc worker --store <URI>`).
+- **Cloud event buses & ingest worker** (`nats`, `kafka`, `eventhubs`, `eventgrid`, `sqs`, `pubsub`, umbrella `event-buses`): `EventPublisher` SPI (`sc serve --events <URI>`) and pull-based ingest worker (`sc worker --from <URI> --store <URI>`). Note: `kafka` and `eventhubs` use pure-Rust `rskafka` (no native `librdkafka`).
+- **Deployment assets**: `deploy/helm/systemcircuit/` (full Kubernetes templates, fail-closed rendering enforced in CI `helm-lint` job — not yet verified on a local `kind` cluster), multi-stage `Dockerfile` (`CARGO_FEATURES` build arg), and an OTel Collector gateway config (`deploy/otel-collector/multi-vendor-100k-rps.yaml`). The **100k RPS** figure is an **untested design target**.
+- **Default build remains offline**: `cargo build -p systemcircuit-cli` with default features adds **zero** cloud/network/TLS crates.
 
 ---
 
@@ -110,8 +121,9 @@ npm run dev
 
 SystemCircuit `v0.1.0-alpha.0` is an **early alpha release** suitable for local evaluation, CI trace analysis, and synthetic/staging experimentation:
 
-- **Ready today**: Core Rust engine (`contracts`, `ingest`, `graph`, `analysis`, `simulation`, `store`, `cli`, `server`, `experiments`), 7-language OpenTelemetry SDKs, React `@xyflow/react` explorer, OTLP/HTTP Protobuf+Gzip & JSON ingestion, SHA-256 content-addressed local store, and Helm/OTel Collector reference configs.
-- **Alpha boundaries**: Public JSON/HTTP v1 schemas and SPI traits may evolve before `v1.0.0`. Production multi-tenant deployments should explicitly configure authentication (`bearer_api_key` or `oidc_jwt`) and review [docs/SECURITY-AND-LIMITS.md](docs/SECURITY-AND-LIMITS.md).
+- **Verified locally**: Core Rust engine (`contracts`, `ingest`, `graph`, `analysis`, `simulation`, `store`, `cli`, `server`, `experiments`), OTLP and vendor-export ingestion, SHA-256 content-addressed tenant-scoped store, `sc serve` Bearer auth, OIDC/JWT auth (against local JWKS server), per-tenant rate limiting, Event Grid push (against local mock HTTP server), persistent import jobs, React `@xyflow/react` explorer, and the Rust, .NET, Node, and Python helper SDKs.
+- **Implemented behind opt-in Cargo features (CI emulator/lint gated, not yet executed against live emulators locally)**: Cloud object storage (`s3://`, `azblob://`, `gcs://`), cloud event buses (`nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`) and `sc worker`, full Helm chart templates (`deploy/helm/systemcircuit/`), and the Go/Java/C++ helper SDKs (CI-only). The OTel Collector 100k RPS config is an **untested design target**.
+- **Alpha boundaries**: Public JSON/HTTP v1 schemas and SPI traits may evolve before `v1.0.0`. `sc serve` fails closed on non-loopback binds without `--auth bearer` or `--auth oidc` (unless explicitly overridden with `--insecure-no-auth`); review [docs/SECURITY-AND-LIMITS.md](docs/SECURITY-AND-LIMITS.md) and [docs/dev/CLOUD-BUILD-REPORT.md](docs/dev/CLOUD-BUILD-REPORT.md).
 - See [STATUS.md](STATUS.md) for detailed milestone status and test evidence.
 
 ---

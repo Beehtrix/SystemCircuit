@@ -1,6 +1,12 @@
-# SystemCircuit — Pluggable Architecture & 100k RPS Cloud-Scale Guide
+# SystemCircuit — Pluggable Architecture & Cloud Deployment Guide
 
-SystemCircuit is a **cloud-agnostic, zero-AI, deterministic causal observability engine** (`#![forbid(unsafe_code)]`). It runs identically on a single developer workstation (`127.0.0.1:8090`, local disk) and in multi-tenant Kubernetes clusters handling **100,000+ RPS** ingress behind an OpenTelemetry Collector gateway.
+SystemCircuit is a **cloud-agnostic, zero-AI, deterministic causal observability engine** (`#![forbid(unsafe_code)]`). It runs identically on a single developer workstation (`127.0.0.1:8090`, local disk, offline default build) and scales out via opt-in Cargo features to multi-tenant Kubernetes clusters behind an OpenTelemetry Collector gateway (**100,000 RPS untested design target**).
+
+> **Honest verification status (`v0.1.0-alpha.0`)**:
+> - **Verified locally by automated tests**: OTLP + 7 vendor trace-export importers, local filesystem and in-memory stores, `object_store` adapter against in-memory and local-FS backends, persistent `ImportJob` records surviving server restarts, tenant-partitioned storage, `sc serve` fail-closed auth & non-loopback guards, SHA-256 hashed Bearer API-key auth (`--auth bearer`), OIDC/JWT RS256/ES256 auth (`--auth oidc`, tested against a local Axum JWKS server with key rotation), per-tenant token-bucket rate limiting (`429` + `Retry-After`), in-memory lifecycle CloudEvents, and Azure Event Grid HTTP push (tested against a local Axum mock HTTP server).
+> - **Implemented behind opt-in Cargo features; unit-tested locally, emulator integration tests wired in CI (`SC_IT_*`) — NOT yet executed locally against live emulators**: AWS S3 / S3-compatible (MinIO/R2/Ceph), Azure Blob (Azurite), GCS (`fake-gcs-server`), NATS, Kafka/Redpanda (`rskafka` pure-Rust), Azure Event Hubs (Kafka protocol via `rskafka`), AWS SQS (LocalStack), and GCP Pub/Sub.
+> - **Deployment & scale status**: `deploy/helm/systemcircuit/` contains complete Kubernetes templates with fail-closed rendering verified by CI (`helm-lint` job; not yet run locally on `kind`). `deploy/otel-collector/multi-vendor-100k-rps.yaml` is an **untested design target** — 100,000 RPS has not been load-tested.
+> - See [docs/dev/CLOUD-BUILD-REPORT.md](dev/CLOUD-BUILD-REPORT.md) for the full feature-to-test matrix, dependency license audit, and local emulator commands.
 
 ---
 
@@ -8,57 +14,129 @@ SystemCircuit is a **cloud-agnostic, zero-AI, deterministic causal observability
 
 Every external integration boundary in SystemCircuit is isolated behind a narrow, deterministic contract so teams can swap storage, event buses, authentication, and vendor log links without modifying the core graph or critical-path engine.
 
-| # | SPI | Purpose | Built-in / Supported Providers |
+| # | SPI | Purpose | Providers & Verification Status |
 |---|---|---|---|
-| 1 | `TelemetryAdapter` | Normalizes incoming telemetry into canonical `SpanRecord` / `GraphSnapshot` v1 with deterministic PII scrubbing and clock-quality tracking. | OTLP/HTTP Protobuf + Gzip (`/v1/traces`), OTLP/JSON, and OTel Collector gateway fan-out from Datadog/Elastic/Grafana/Chronicle/New Relic/Kusto/Splunk pipelines. |
-| 2 | `ArtifactStore` & `MetadataIndex` | Content-addressed, SHA-256 verified persistence for raw run artifacts, `GraphSnapshot`s, and run manifests partitioned by tenant and safe `run_id`. | `local` (filesystem), `aws_s3`, `azure_blob`, `gcp_gcs`, `s3_compatible` (MinIO, Ceph RGW, Cloudflare R2). |
-| 3 | `JobQueue` & CloudEvents v1.0 | Decouples high-throughput trace ingestion from asynchronous graph construction, run comparison, and regression notification using CloudEvents v1.0 envelopes. | `in_memory`, `kafka`, `azure_event_hubs`, `azure_event_grid`, `aws_sqs`, `gcp_pubsub`, `nats` (JetStream). |
-| 4 | `TenantAuthProvider` & `RateLimiter` | Authenticates callers, resolves tenant isolation scopes, and enforces per-tenant RPS / span-rate quotas before payload decoding. | `loopback_no_auth` (local dev only), `bearer_api_key`, `oidc_jwt` (JWKS + tenant claim). |
-| 5 | `ExperimentRunner` | Policy-gated controlled experiment planner and executor with explicit blast-radius budgets, expiry timestamps, and deterministic rollback triggers. | Local dry-run / canary manifest runner; pluggable into Kubernetes Argo Rollouts, Flagger, or feature-flag controllers. |
-| 6 | `ExternalLogLink` | Correlates any SystemCircuit trace or critical-path span directly to raw logs in the team's existing observability/SIEM platform without duplicating log storage. | `datadog`, `elastic` (Kibana), `grafana`, `chronicle`, `newrelic`, `kusto` (ADX), `splunk` (`ui/src/logLinks.ts`). |
+| 1 | `TelemetryAdapter` | Normalizes incoming telemetry into canonical `SpanRecord` / `GraphSnapshot` v1 with deterministic PII scrubbing and clock-quality tracking. | **Verified locally**: OTLP/HTTP Protobuf + Gzip (`/v1/traces`), OTLP/JSON, and JSON trace-export importers for Datadog, Elastic, Grafana Tempo, Chronicle, New Relic, Kusto, and Splunk. |
+| 2 | `ArtifactStore` & `MetadataIndex` | Content-addressed, SHA-256 verified persistence for raw run artifacts, `GraphSnapshot`s, and run manifests partitioned by tenant and safe `run_id`. | **Verified locally**: `local` (filesystem), `in_memory`, `object_store` in-memory/local-FS. **Opt-in Cargo feature (unit-tested locally; CI `SC_IT_*` emulator tests)**: `aws_s3`, `s3_compatible` (MinIO/Ceph/R2), `azure_blob`, `gcp_gcs`. |
+| 3 | `EventPublisher`, `JobQueue` & CloudEvents v1.0 | Publishes lifecycle CloudEvents v1.0, persists `ImportJob` records across restarts, and decouples ingestion via `sc worker`. | **Verified locally**: `in_memory`, persistent `ImportJob` store, `azure_event_grid` (local Axum mock HTTP server). **Opt-in Cargo feature (unit-tested locally; CI `SC_IT_*` emulator tests)**: `nats`, `kafka` (`rskafka`), `azure_event_hubs`, `aws_sqs`, `gcp_pubsub`. |
+| 4 | `TenantAuthProvider` & `RateLimiter` | Authenticates callers, resolves tenant isolation scopes, and enforces per-tenant RPS / burst quotas before payload decoding. | **Verified locally**: `none` (`LoopbackNoAuth`, local dev only), `bearer` (`BearerApiKeyAuth`, SHA-256 constant-time), `oidc` (`OidcJwtAuth`, RS256/ES256 JWKS discovery & rotation against local Axum JWKS server), and `TokenBucketRateLimiter`. |
+| 5 | `ExperimentRunner` | Policy-gated controlled experiment planner and executor with explicit blast-radius budgets, expiry timestamps, and deterministic rollback triggers. | **Verified locally**: Local dry-run / canary manifest runner (`crates/experiments`). |
+| 6 | `ExternalLogLink` | Correlates any SystemCircuit trace or critical-path span directly to raw logs in the team's existing observability/SIEM platform without duplicating log storage. | **Verified locally**: `datadog`, `elastic` (Kibana), `grafana`, `chronicle`, `newrelic`, `kusto` (ADX), `splunk` (`ui/src/logLinks.ts`). |
 
 ### Security Invariants Across All SPIs
-- **Path-traversal & ID hygiene**: All `tenant_id`, `run_id`, and `trace_id` values are validated against strict allowlists before touching storage paths or object keys.
-- **Loopback-first defaults**: `sc serve` binds `127.0.0.1:8090` by default; cluster deployments must explicitly pass `--allow-non-loopback` and enable `bearer_api_key` or `oidc_jwt`.
+- **Path-traversal & ID hygiene**: All `tenant_id`, `run_id`, and `trace_id` values are validated against strict allowlists (`^[A-Za-z0-9._-]+$`) before touching storage paths or object keys.
+- **Loopback-first & fail-closed defaults**: `sc serve` binds `127.0.0.1:8090` by default. Passing `--allow-non-loopback` with `--auth none` **refuses to start** unless `--insecure-no-auth` is explicitly passed (which emits a loud warning).
+- **No credentials in URIs**: `StorageBackendConfig::from_uri` rejects credentials in URI query strings; cloud clients use standard environment/instance-identity chains (EKS IRSA, Azure Workload Identity, GKE Workload Identity, or env vars).
 - **Safe external deep-links**: `ExternalLogLink` strictly enforces `https:` or `http:` base URLs (rejecting `javascript:`, `data:`, `file:`, and embedded credentials) and encodes all trace/span IDs with `encodeURIComponent`, opening links with `target="_blank" rel="noopener noreferrer"`.
 - **Epistemic transparency**: Sampling policy, graph completeness (`complete` vs. `partial`), clock quality, ties, and unexplained gaps are always preserved end-to-end and never hidden in CLI, API, or UI outputs.
 
 ---
 
-## 2. Plugging In Cloud Storage & Event Buses (Helm)
+## 2. Opt-In Cargo Features
 
-All cloud backends are configured declaratively in [`deploy/helm/systemcircuit/values.yaml`](../deploy/helm/systemcircuit/values.yaml).
+The default build (`cargo build -p systemcircuit-cli`) stays **100% offline** with **zero** cloud SDK, HTTP client (`reqwest`), TLS, or native C dependencies. Enable cloud providers selectively at build time:
 
-### Object Storage (`storage.provider`)
-Switch `storage.provider` to one of `local`, `aws_s3`, `azure_blob`, `gcp_gcs`, or `s3_compatible`:
+| Cargo Feature | Crate(s) | Underlying Pure-Rust Client(s) | Purpose |
+|---|---|---|---|
+| `cloud-aws` | `store`, `server`, `cli` | `object_store` (`aws`) | AWS S3 and S3-compatible (MinIO, Ceph RGW, Cloudflare R2) |
+| `cloud-azure` | `store`, `server`, `cli` | `object_store` (`azure`) | Azure Blob Storage (`azblob://`) |
+| `cloud-gcp` | `store`, `server`, `cli` | `object_store` (`gcp`) | Google Cloud Storage (`gcs://`) |
+| `cloud-storage` | `store`, `server`, `cli` | Umbrella: `cloud-aws`, `cloud-azure`, `cloud-gcp` | All cloud object storage backends |
+| `nats` | `server`, `cli` | `async-nats` (`ring`), `futures-util` | NATS / JetStream publisher & `sc worker` consumer |
+| `kafka` | `server`, `cli` | `rskafka` (`transport-tls`, pure-Rust) | Apache Kafka / Redpanda publisher & `sc worker` consumer |
+| `eventhubs` | `server`, `cli` | Reuses `kafka` (`rskafka`) | Azure Event Hubs Kafka-compatible endpoint |
+| `eventgrid` | `server`, `cli` | `reqwest` (`rustls-tls`) | Azure Event Grid CloudEvents v1.0 HTTPS push publisher |
+| `sqs` | `server`, `cli` | `aws-config`, `aws-sdk-sqs` | AWS SQS publisher & `sc worker` consumer |
+| `pubsub` | `server`, `cli` | `reqwest` (`rustls-tls`), `base64` | GCP Pub/Sub REST publisher & `sc worker` consumer |
+| `event-buses` | `server`, `cli` | Umbrella: `nats`, `kafka`, `eventhubs`, `eventgrid`, `sqs`, `pubsub` | All cloud event bus backends |
+| `oidc` | `server`, `cli` | `jsonwebtoken`, `reqwest` (`rustls-tls`) | OIDC Discovery + JWKS RS256/ES256 JWT authentication |
 
-- **AWS S3 (`aws_s3`)**: Set `storage.aws_s3.bucket`, `region`, and optional `kmsKeyArn`. Prefer EKS IRSA annotations on `serviceAccount.annotations` instead of static keys.
-- **Azure Blob Storage (`azure_blob`)**: Set `storage.azure_blob.storageAccount` and `container`. Prefer Azure Workload Identity on the Pod ServiceAccount.
-- **Google Cloud Storage (`gcp_gcs`)**: Set `storage.gcp_gcs.bucket` and `projectId`. Prefer GKE Workload Identity.
-- **S3-Compatible (`s3_compatible`)**: Point `endpoint` to MinIO, Ceph RGW, or R2 with `forcePathStyle: true` and an `existingSecret` reference.
-
-### Event Bus / Job Queue (`eventBus.provider`)
-Switch `eventBus.provider` to decouple ingestion from analysis workers:
-
-- **Apache Kafka (`kafka`)**: Configure `brokers`, `topicIngest`, `topicEvents`, `consumerGroup`, and `SASL_SSL` credentials via `existingSecret`.
-- **Azure Event Hubs (`azure_event_hubs`)** / **Azure Event Grid (`azure_event_grid`)**: Configure `namespace` + `eventHubName` (Kafka/AMQP stream) or `topicEndpoint` (CloudEvents v1.0 push).
-- **AWS SQS (`aws_sqs`)**: Configure `queueUrl` and `region` with long polling (`waitTimeSeconds: 20`).
-- **GCP Pub/Sub (`gcp_pubsub`)**: Configure `projectId`, `topic`, and `subscription`.
-- **NATS JetStream (`nats`)**: Configure `url`, `stream`, and `subjectPrefix`.
-
-### Multi-Tenant Authentication (`auth.provider`)
-- Local workstation: `loopback_no_auth` (default).
-- Service-to-service / OTel Collector ingress: `bearer_api_key` with `Authorization: Bearer <token>` and `X-SystemCircuit-Tenant: <tenant>` backed by a Kubernetes Secret.
-- Enterprise SSO / UI API access: `oidc_jwt` with `issuerUrl`, `audience`, and `tenantClaim`.
+Attempting to use a backend URI whose Cargo feature was not compiled in fails cleanly with an explicit `Unsupported` error naming the exact feature to enable.
 
 ---
 
-## 3. 100,000 RPS Architecture: Tail Sampling + Micro-Batching
+## 3. CLI Flags Reference (`sc serve` & `sc worker`)
 
-Sustaining **100,000 RPS** without blowing up storage or CPU budgets relies on a two-stage pipeline:
+### `sc serve`
+| Flag | Default | Description |
+|---|---|---|
+| `--bind <ADDR>` | `127.0.0.1:8090` | Listener socket address (loopback-only by default). |
+| `--allow-non-loopback` | `false` | Required opt-in to bind outside loopback (`127.0.0.1` / `::1`). |
+| `--store <URI-or-PATH>` | `.systemcircuit/runs` | Local directory path or storage URI (`file://`, `s3://`, `azblob://`, `gcs://`). |
+| `--events <URI>` | `memory://` | Event broker URI for lifecycle CloudEvents (`memory://`, `nats://`, `kafka://`, `eventhubs://`, `eventgrid://`, `sqs://`, `pubsub://`). |
+| `--auth <MODE>` | `none` | Authentication provider: `none`, `bearer`, or `oidc`. |
+| `--api-keys-file <PATH>` | *(none)* | JSON file mapping SHA-256 API key hashes to `{ tenant_id, subject, scopes }` (required when `--auth bearer`). |
+| `--oidc-issuer <URL>` | *(none)* | OIDC issuer base URL for `.well-known/openid-configuration` discovery (required when `--auth oidc`). |
+| `--oidc-audience <AUD>` | *(none)* | Expected JWT `aud` claim (required when `--auth oidc`). |
+| `--oidc-tenant-claim <NAME>` | `tenant_id` | JWT claim carrying the SystemCircuit tenant identifier. |
+| `--oidc-scopes-claim <NAME>` | `scope` | JWT claim carrying authorization scopes (space-delimited string or JSON array). |
+| `--rate-limit-rps <U64>` | *(unlimited)* | Per-tenant steady-state token-bucket rate limit in requests/second. |
+| `--rate-limit-burst <U64>` | `= rps` | Per-tenant token-bucket burst capacity (defaults to `--rate-limit-rps` if omitted). |
+| `--insecure-no-auth` | `false` | Explicit override permitting `--allow-non-loopback` with `--auth none` (logs a loud security warning). |
+
+### `sc worker` (Pull-Based Ingest Consumer)
+Consumes telemetry payloads or CloudEvents from a pull-based broker (`memory://`, `nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`) and imports them through the bounded `ingest` pipeline with the same `IngestLimits` and sensitive-key redaction as `sc serve`.
+
+> **Azure Event Grid is push-only**: `sc worker --from eventgrid://...` rejects push-only Event Grid URIs with a clear message instructing operators to target `POST /v1/events/cloudevents` on `sc serve` instead.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--from <URI>` | *(required)* | Source pull-based event broker URI. |
+| `--store <URI-or-PATH>` | `.systemcircuit/runs` | Destination run store path or cloud storage URI. |
+| `--tenant <ID>` | `local` | Target tenant identifier (`^[A-Za-z0-9._-]+$`). |
+| `--format <FMT>` | `auto` | Telemetry adapter format (`auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`, `splunk`, `chronicle`). |
+| `--max-messages <N>` | *(unbounded)* | Optional maximum message count to consume before exiting cleanly. |
+
+---
+
+## 4. Environment Variables Reference
+
+| Variable | Used By | Purpose |
+|---|---|---|
+| `SYSTEMCIRCUIT_EVENTGRID_KEY` | `eventgrid` | Azure Event Grid topic SAS key sent as `aeg-sas-key` header. |
+| `SYSTEMCIRCUIT_EVENTGRID_TOKEN` | `eventgrid` | Azure AD Bearer token for Event Grid (alternative to `SYSTEMCIRCUIT_EVENTGRID_KEY`). |
+| `PUBSUB_EMULATOR_HOST` | `pubsub` | Base host:port for GCP Pub/Sub emulator (e.g. `127.0.0.1:8085`, uses HTTP without OAuth). |
+| `GOOGLE_OAUTH_ACCESS_TOKEN` | `pubsub` | OAuth2 Bearer access token for live GCP Pub/Sub REST calls. |
+| `AWS_ENDPOINT_URL` | `sqs` | Custom AWS endpoint URL (e.g. `http://127.0.0.1:4566` for LocalStack). |
+| `SYSTEMCIRCUIT_EVENTHUBS_BROKER` | `eventhubs` | Optional Kafka-protocol broker override for Event Hubs emulator testing. |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | `cloud-aws`, `sqs` | Standard AWS credential chain (prefer EKS IRSA in Kubernetes). |
+| `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY` | `cloud-azure` | Standard Azure Blob credentials (prefer Azure Workload Identity). |
+| `GOOGLE_SERVICE_ACCOUNT`, `STORAGE_EMULATOR_HOST` | `cloud-gcp` | Standard GCS credentials or `fake-gcs-server` emulator host. |
+| `SC_IT_MINIO`, `SC_IT_AZURITE`, `SC_IT_GCS`, `SC_IT_NATS`, `SC_IT_KAFKA`, `SC_IT_SQS`, `SC_IT_PUBSUB`, `SC_IT_EVENTHUBS` | Integration tests | Set to `1` to enable live emulator tests in `cloud_object_store_it` and `event_buses_it` (all default to off). |
+
+---
+
+## 5. Lifecycle CloudEvents v1.0 Naming
+
+When `sc serve --events <URI>` is configured, the server publishes CNCF CloudEvents v1.0 envelopes with:
+- **`specversion`**: `"1.0"`
+- **`source`**: `"urn:systemcircuit:server"`
+- **Extension attributes**: `systemcircuittenantid`, `systemcircuitrunid` (when applicable)
+- **Lifecycle `type` values**:
+  - `io.systemcircuit.run.imported` — emitted after a run is imported and persisted (via `/v1/traces`, `/v1/imports`, or `/v1/events/cloudevents`).
+  - `io.systemcircuit.comparison.completed` — emitted after `POST /v1/comparisons` succeeds.
+  - `io.systemcircuit.simulation.completed` — emitted after `POST /v1/simulations` succeeds.
+  - `io.systemcircuit.import.failed` — emitted when an asynchronous import job fails validation or ingestion.
+
+---
+
+## 6. Plugging In Cloud Storage, Event Buses & Auth via Helm
+
+All cloud backends are configured declaratively in [`deploy/helm/systemcircuit/values.yaml`](../deploy/helm/systemcircuit/values.yaml) and rendered by [`deploy/helm/systemcircuit/templates/`](../deploy/helm/systemcircuit/templates/):
+
+- **Object Storage (`storage.provider`)**: `local` (renders PVC), `aws_s3` (bucket/region/prefix, prefer EKS IRSA via `serviceAccount.annotations`), `s3_compatible` (MinIO/Ceph/R2 with `endpoint`), `azure_blob` (storageAccount/container/prefix, prefer Azure Workload Identity), or `gcp_gcs` (bucket/prefix, prefer GKE Workload Identity).
+- **Event Bus (`eventBus.provider`)**: `in_memory`, `nats`, `kafka`, `azure_event_hubs`, `azure_event_grid` (push-only), `aws_sqs`, or `gcp_pubsub`. Setting `worker.enabled=true` with any pull-based broker renders a dedicated `sc worker` Deployment.
+- **Multi-Tenant Authentication (`auth.provider`)**: `bearer` (mounts `existingSecret` at `/etc/systemcircuit/api-keys/keys.json`), `oidc` (`issuerUrl`, `audience`, `tenantClaim`, `scopesClaim`), or `none` (**strictly forbidden** when `server.allowNonLoopback=true` — Helm template rendering fails closed).
+- **Hardened Pod Defaults**: Non-root UID/GID `10001`, `readOnlyRootFilesystem: true`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, `/v1/health` probes, HPA, and PDB.
+
+---
+
+## 7. 100,000 RPS Reference Architecture (Untested Design Target)
+
+> **Honesty notice**: The 100,000 RPS throughput figure below is an **untested design target** for the reference OpenTelemetry Collector gateway configuration (`deploy/otel-collector/multi-vendor-100k-rps.yaml`). It has **not** been load-tested.
 
 ```text
-Application Fleet (100,000 RPS, OTLP gRPC/HTTP)
+Application Fleet (100,000 RPS target, OTLP gRPC/HTTP)
         │
         ▼
 [Tier 1] Trace-ID Load-Balancing OTel Collectors
@@ -72,27 +150,35 @@ Application Fleet (100,000 RPS, OTLP gRPC/HTTP)
         └─ 4. batch                   (4,096–8,192 spans / 500ms micro-batches)
         │
         ├──▶ SystemCircuit (`otlphttp/systemcircuit`, protobuf + gzip -> /v1/traces)
-        │       └─ Server micro-batching + HPA (3..40 replicas) -> Object Storage + Event Bus
+        │       └─ Authenticated + rate-limited HPA (3..40 replicas) -> Object Storage + Event Bus
         └──▶ Optional Fan-Out: Datadog / Elastic / Grafana Tempo / Chronicle / New Relic / Kusto / Splunk
 ```
 
-### Why This Scales Cleanly
-1. **95–98% Volume Reduction Without Losing Signal**: At 100,000 RPS, tail sampling retains **100% of errors**, **100% of slow traces (`> 250ms`)**, and **100% of canary/experiment arms**, while keeping a **1% probabilistic baseline** (~1,000–3,000 RPS forwarded to SystemCircuit).
-2. **Protobuf + Gzip Micro-Batching**: Encoding 4,096–8,192 spans per gzipped protobuf batch reduces network overhead and HTTP framing cost by >10x compared to per-span JSON.
-3. **Zero Log Duplication**: SystemCircuit stores compact causal execution graphs and critical-path evidence while linking directly to raw logs in Datadog, Kibana, Grafana, Chronicle, New Relic, Kusto, or Splunk via `ExternalLogLink`.
-4. **HPA Elasticity**: `deploy/helm/systemcircuit/values.yaml` configures Kubernetes HPA (`minReplicas: 3`, `maxReplicas: 40`, fast scale-up over 30s, conservative 300s scale-down stabilization) with non-root read-only containers built from the root [`Dockerfile`](../Dockerfile).
-
 ---
 
-## 4. Quickstart Commands
+## 8. Quickstart Commands
 
 ```bash
-# Build the cloud-agnostic container image (Rust `sc` release + React `ui/` static bundle)
-docker build -t systemcircuit:local .
+# Build the cloud-enabled container image (default CARGO_FEATURES="cloud-storage,oidc,nats", excludes kafka)
+docker build -t systemcircuit:cloud .
+
+# Build a minimal offline container image (zero cloud/network/TLS crates)
+docker build --build-arg CARGO_FEATURES="" -t systemcircuit:offline .
 
 # Run locally on loopback only (127.0.0.1:8090)
-docker run --rm -p 127.0.0.1:8090:8090 systemcircuit:local
+docker run --rm -p 127.0.0.1:8090:8090 systemcircuit:cloud
 
-# Deploy the OTel Collector gateway config alongside SystemCircuit
+# Lint & render the Helm chart (example: AWS S3 + NATS + OIDC)
+helm lint deploy/helm/systemcircuit
+helm template sc deploy/helm/systemcircuit \
+  --set storage.provider=aws_s3 \
+  --set storage.aws_s3.bucket=my-runs-bucket \
+  --set eventBus.provider=nats \
+  --set worker.enabled=true \
+  --set auth.provider=oidc \
+  --set auth.oidc.issuerUrl=https://issuer.example.com \
+  --set auth.oidc.audience=systemcircuit-api
+
+# Deploy the reference OTel Collector gateway config alongside SystemCircuit (untested design target)
 otelcol-contrib --config deploy/otel-collector/multi-vendor-100k-rps.yaml
 ```

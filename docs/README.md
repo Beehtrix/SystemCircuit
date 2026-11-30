@@ -2,7 +2,7 @@
 
 Welcome to the **SystemCircuit** documentation. SystemCircuit is an open-source, Rust-first, deterministic causal observability, execution-graph attribution, and performance optimization platform — built with `#![forbid(unsafe_code)]` and **zero AI/LLM runtime dependencies**.
 
-Whether you are evaluating SystemCircuit on a laptop in 5 minutes, migrating a latency-sensitive service to Rust, or running a 100,000 RPS multi-tenant observability pipeline in Kubernetes, use the learning paths below to jump straight to what you need.
+Whether you are evaluating SystemCircuit on a laptop in 5 minutes, migrating a latency-sensitive service to Rust, or configuring a multi-tenant Kubernetes deployment (100,000 RPS untested design target), use the learning paths below to jump straight to what you need.
 
 ---
 
@@ -12,9 +12,9 @@ Whether you are evaluating SystemCircuit on a laptop in 5 minutes, migrating a l
 | :---: | :--- | :---: | :--- |
 | **1** | **[5-Minute Getting Started](GETTING-STARTED.md)** | 5 min | Build `sc`, import synthetic & C#/Rust traces, inspect critical paths, run `sc compare` & `sc simulate`, open the standalone HTML and live React explorers, and import vendor exports. |
 | **2** | **[Concepts & Deep-Dive Learning](CONCEPTS-AND-LEARNING.md)** | 15 min | Visual Mermaid lessons on why waterfalls & summing p95s mislead, temporal activity DAGs, clipped-interval exclusive time, critical path & slack shifts, evidence taxonomy, cross-language alignment, and parity-gated A/B experiments. |
-| **3** | **[Production Use Cases & Playbooks](USE-CASES.md)** | 15 min | 5 concrete engineering playbooks: C#/Python/Node → Rust migration, hunting p95 regressions alongside 7 telemetry vendors, pre-release counterfactual capacity planning, GitHub Actions CI gates, and 100k RPS cloud deployment. |
+| **3** | **[Production Use Cases & Playbooks](USE-CASES.md)** | 15 min | 5 concrete engineering playbooks: C#/Python/Node → Rust migration, hunting p95 regressions alongside 7 telemetry vendors, pre-release counterfactual capacity planning, GitHub Actions CI gates, and a reference cloud deployment design. |
 | **4** | **[Public Synthetic Demo Walkthrough](PUBLIC-DEMO.md)** | 10 min | Reproducible offline end-to-end walkthrough running the paired C# ASP.NET Core and Rust Axum reference Order APIs with `sc export` integrity verification and policy-gated experiments. |
-| **5** | **[Pluggable Architecture & 100k RPS Cloud Scale](PLUGINS-AND-CLOUD-SCALE.md)** | 10 min | The 6 Service Provider Interfaces (SPIs), Helm configuration for S3/Azure Blob/GCS & Kafka/Event Hubs/Event Grid/SQS/PubSub/NATS, and the 2-tier tail-sampling OTel Collector gateway. |
+| **5** | **[Pluggable Architecture & Cloud Deployment](PLUGINS-AND-CLOUD-SCALE.md)** | 10 min | The 6 Service Provider Interfaces (SPIs), opt-in Cargo features, CLI flags, env vars, CloudEvents lifecycle types, honest verification status for cloud storage/event buses/OIDC/Helm, and the reference tail-sampling OTel Collector gateway (100k RPS untested design target). |
 | **6** | **[Security Model, Privacy & Resource Limits](SECURITY-AND-LIMITS.md)** | 10 min | Threat model, loopback-only default binding (`127.0.0.1:8090`), PII/sensitive-key scrubbing, `IngestLimits` / `GraphPolicy` caps, SHA-256 tamper detection, and deny-by-default experiment guardrails. |
 
 ---
