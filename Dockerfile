@@ -25,7 +25,7 @@
 # Stage 1: Rust release builder
 # -----------------------------------------------------------------------------
 # 1.94+: the locked aws-sdk-sqs / aws-smithy-* crates (feature `sqs`) require rustc 1.94.1.
-FROM rust:1.94-bookworm AS rust-builder
+FROM rust:1.100-bookworm AS rust-builder
 
 ARG CARGO_FEATURES="cloud-storage,oidc,event-buses"
 
@@ -53,7 +53,7 @@ RUN if [ -n "${CARGO_FEATURES}" ]; then \
 # -----------------------------------------------------------------------------
 # Stage 2: UI static asset builder
 # -----------------------------------------------------------------------------
-FROM node:22-alpine AS ui-builder
+FROM node:26-alpine AS ui-builder
 
 WORKDIR /ui
 
