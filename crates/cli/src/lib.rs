@@ -25,11 +25,11 @@ use systemcircuit_contracts::{
 use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{AdapterRegistry, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
-pub use systemcircuit_server::PluginsResponse;
 use systemcircuit_server::{
-    registered_plugins, serve as serve_http, validate_server_config, AuthMode, RateLimitConfig,
-    ServerConfig,
+    registered_plugins, run_worker, serve as serve_http, validate_server_config, AuthMode,
+    RateLimitConfig, ServerConfig, WorkerConfig,
 };
+pub use systemcircuit_server::{PluginsResponse, WorkerSummary};
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
 use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest};
 
@@ -212,6 +212,29 @@ pub enum Commands {
         /// Explicit opt-in allowing non-loopback bind with `--auth none` (emits a loud warning).
         #[arg(long, default_value_t = false)]
         insecure_no_auth: bool,
+        /// Event broker URI for lifecycle CloudEvents (`memory://`, `nats://`, `kafka://`,
+        /// `eventhubs://`, `eventgrid://`, `sqs://`, `pubsub://`). Defaults to `memory://`.
+        #[arg(long, default_value = "memory://")]
+        events: String,
+    },
+
+    /// Run the pull-based telemetry ingest worker consuming from an event broker into a run store.
+    Worker {
+        /// Source event broker URI (`memory://`, `nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`).
+        #[arg(long)]
+        from: String,
+        /// Destination run store directory path or storage URI (`file://`, `s3://`, `azblob://`, `gcs://`).
+        #[arg(long, default_value = DEFAULT_STORE_DIR)]
+        store: String,
+        /// Target tenant identifier (`[A-Za-z0-9._-]+`).
+        #[arg(long, default_value = "local")]
+        tenant: String,
+        /// Telemetry adapter format (`auto` or explicit adapter name).
+        #[arg(long, default_value = "auto")]
+        format: String,
+        /// Optional maximum number of messages to consume before exiting cleanly.
+        #[arg(long)]
+        max_messages: Option<usize>,
     },
 }
 
@@ -459,6 +482,7 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             rate_limit_rps,
             rate_limit_burst,
             insecure_no_auth,
+            events,
         } => {
             let bind_addr: SocketAddr = bind.parse().map_err(|err| {
                 ContractError::Validation(format!("invalid --bind socket address '{bind}': {err}"))
@@ -474,6 +498,7 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
                 bind_addr,
                 store_root,
                 store_uri,
+                events_uri: Some(events),
                 allow_non_loopback,
                 auth_mode,
                 api_keys_file,
@@ -482,6 +507,22 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             };
             cmd_serve_with_config(config)?;
             Ok("{}".to_owned())
+        }
+        Commands::Worker {
+            from,
+            store,
+            tenant,
+            format,
+            max_messages,
+        } => {
+            let summary = cmd_worker(WorkerConfig {
+                broker_uri: from,
+                store_uri: store,
+                tenant_id: tenant,
+                format,
+                max_messages,
+            })?;
+            to_canonical_json_string(&summary)
         }
     }
 }
@@ -1122,6 +1163,14 @@ pub fn cmd_serve_with_config(config: ServerConfig) -> Result<(), ContractError> 
         ContractError::Validation(format!("failed to initialize Tokio runtime: {err}"))
     })?;
     runtime.block_on(serve_http(config))
+}
+
+/// Runs the pull-based telemetry ingest worker consuming from an event broker into a run store.
+pub fn cmd_worker(config: WorkerConfig) -> Result<WorkerSummary, ContractError> {
+    let runtime = tokio::runtime::Runtime::new().map_err(|err| {
+        ContractError::Validation(format!("failed to initialize Tokio runtime: {err}"))
+    })?;
+    runtime.block_on(run_worker(config))
 }
 
 fn to_canonical_json_string<T: Serialize>(value: &T) -> Result<String, ContractError> {

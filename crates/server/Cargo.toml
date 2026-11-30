@@ -14,6 +14,13 @@ cloud-aws = ["cloud-object-store", "systemcircuit-store/cloud-aws"]
 cloud-azure = ["cloud-object-store", "systemcircuit-store/cloud-azure"]
 cloud-gcp = ["cloud-object-store", "systemcircuit-store/cloud-gcp"]
 cloud-storage = ["cloud-aws", "cloud-azure", "cloud-gcp"]
+nats = ["dep:async-nats", "dep:futures-util"]
+kafka = ["dep:rskafka"]
+eventhubs = ["kafka"]
+eventgrid = ["dep:reqwest"]
+sqs = ["dep:aws-config", "dep:aws-sdk-sqs"]
+pubsub = ["dep:reqwest", "dep:base64"]
+event-buses = ["nats", "kafka", "eventhubs", "eventgrid", "sqs", "pubsub"]
 
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }
@@ -23,7 +30,14 @@ systemcircuit-graph = { path = "../graph" }
 systemcircuit-ingest = { path = "../ingest" }
 systemcircuit-simulation = { path = "../simulation" }
 systemcircuit-store = { path = "../store" }
+async-nats = { workspace = true, optional = true }
+aws-config = { workspace = true, optional = true }
+aws-sdk-sqs = { workspace = true, optional = true }
 axum = { workspace = true }
+base64 = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rskafka = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

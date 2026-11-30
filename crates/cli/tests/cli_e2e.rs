@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use systemcircuit_cli::{
     ExperimentPlanOutput, ExperimentRunOutput, GraphOutput, ImportOutput, PluginsResponse,
-    VersionOutput, ViewOutput,
+    VersionOutput, ViewOutput, WorkerSummary,
 };
 use systemcircuit_contracts::{
     ComparisonNodeStatus, ComparisonReport, EvidenceClass, ExperimentLimits, ExperimentManifest,
@@ -1246,6 +1246,93 @@ fn serve_cloud_store_uri_validation_and_feature_gate() {
         assert!(
             stderr.contains("cloud-aws"),
             "stderr must name Cargo feature 'cloud-aws', got: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn worker_eventgrid_push_only_and_serve_events_validation() {
+    let tmp = TempTestDir::new("worker-and-events");
+    let store_str = tmp.path().to_str().unwrap();
+
+    // 1. sc worker --from eventgrid://... must return push-only guidance and exit nonzero.
+    let out = run_sc(&[
+        "worker",
+        "--from",
+        "eventgrid://my-topic.eastus-1.eventgrid.azure.net/api/events",
+        "--store",
+        store_str,
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc worker --from eventgrid:// MUST fail as push-only"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("push-only") && stderr.contains("/v1/events/cloudevents"),
+        "stderr must explain Event Grid is push-only and targets /v1/events/cloudevents, got: {stderr}"
+    );
+
+    // 2. sc worker --from memory:// succeeds cleanly with 0 messages processed.
+    let stdout = run_sc_ok(&[
+        "worker",
+        "--from",
+        "memory://",
+        "--store",
+        store_str,
+        "--tenant",
+        "local",
+        "--format",
+        "auto",
+        "--max-messages",
+        "5",
+    ]);
+    let summary: WorkerSummary = serde_json::from_slice(&stdout).expect("parse WorkerSummary JSON");
+    assert_eq!(summary.schema_version, SCHEMA_VERSION_V1);
+    assert_eq!(summary.broker, "memory");
+    assert_eq!(summary.tenant_id, "local");
+    assert_eq!(summary.messages_processed, 0);
+    assert_eq!(summary.messages_failed, 0);
+
+    // 3. sc serve --events with unsupported scheme fails validation.
+    let out = run_sc(&[
+        "serve",
+        "--store",
+        store_str,
+        "--events",
+        "unsupported://broker/topic",
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve --events unsupported:// MUST fail validation"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unsupported event broker URI scheme"),
+        "stderr must report unsupported event broker URI scheme, got: {stderr}"
+    );
+
+    // 4. When kafka feature is disabled, sc serve --events kafka://... must name 'kafka'.
+    #[cfg(not(feature = "kafka"))]
+    {
+        let out = run_sc(&[
+            "serve",
+            "--store",
+            store_str,
+            "--events",
+            "kafka://127.0.0.1:9092/traces",
+        ]);
+        assert!(
+            !out.status.success(),
+            "sc serve --events kafka:// MUST fail when kafka feature is disabled"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("kafka"),
+            "stderr must name Cargo feature 'kafka', got: {stderr}"
         );
     }
 }

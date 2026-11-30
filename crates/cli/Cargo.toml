@@ -33,6 +33,13 @@ cloud-gcp = [
     "systemcircuit-server/cloud-gcp",
 ]
 cloud-storage = ["cloud-aws", "cloud-azure", "cloud-gcp"]
+nats = ["systemcircuit-server/nats"]
+kafka = ["systemcircuit-server/kafka"]
+eventhubs = ["systemcircuit-server/eventhubs"]
+eventgrid = ["systemcircuit-server/eventgrid"]
+sqs = ["systemcircuit-server/sqs"]
+pubsub = ["systemcircuit-server/pubsub"]
+event-buses = ["systemcircuit-server/event-buses"]
 
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }

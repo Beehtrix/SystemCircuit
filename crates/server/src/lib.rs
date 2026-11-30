@@ -8,8 +8,15 @@
 
 #![forbid(unsafe_code)]
 
+pub mod events;
 pub mod spi;
 
+pub use events::{
+    build_lifecycle_event, open_event_publisher, run_worker, EventPublisher,
+    InMemoryEventPublisher, WorkerConfig, WorkerSummary, EVENT_SOURCE,
+    EVENT_TYPE_COMPARISON_COMPLETED, EVENT_TYPE_IMPORT_FAILED, EVENT_TYPE_RUN_IMPORTED,
+    EVENT_TYPE_SIMULATION_COMPLETED,
+};
 pub use spi::{
     constant_time_eq, BearerApiKeyAuth, CloudEventV1, EventBrokerConfig, HashedBearerApiKeyAuth,
     InMemoryJobQueue, JobQueue, LoopbackNoAuth, TenantAuthProvider, TenantContext,
@@ -55,7 +62,9 @@ use systemcircuit_store::{
     MANIFEST_FILENAME,
 };
 #[cfg(feature = "cloud-object-store")]
-use systemcircuit_store::{ObjectStoreArtifactStore, ObjectStoreMetadataIndex, TenantScopedStore};
+use systemcircuit_store::{
+    ArtifactStore, ObjectStoreArtifactStore, ObjectStoreMetadataIndex, TenantScopedStore,
+};
 
 /// Default port for the localhost-only HTTP v1 server.
 pub const DEFAULT_PORT: u16 = 8090;
@@ -261,6 +270,86 @@ impl ServerRunStore {
             Self::Cloud(store) => store.write_json_artifact(tenant_id, run_id, rel_path, value),
         }
     }
+
+    fn persist_job(&self, tenant_id: &str, job: &ImportJob) -> Result<(), ContractError> {
+        validate_safe_id(tenant_id)?;
+        validate_safe_id(&job.job_id)?;
+        let bytes = canonical_json_bytes(job)?;
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                let jobs_dir = store.root().join("jobs");
+                std::fs::create_dir_all(&jobs_dir).map_err(|err| {
+                    ContractError::Validation(format!(
+                        "failed to create jobs directory '{}': {err}",
+                        jobs_dir.display()
+                    ))
+                })?;
+                let job_path = jobs_dir.join(format!("{}.json", job.job_id));
+                std::fs::write(&job_path, bytes).map_err(|err| {
+                    ContractError::Validation(format!(
+                        "failed to persist job record '{}': {err}",
+                        job_path.display()
+                    ))
+                })?;
+                Ok(())
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => {
+                let key = format!("tenants/{tenant_id}/jobs/{}.json", job.job_id);
+                let _ = store.artifacts().put_object(&key, &bytes)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn load_job(&self, tenant_id: &str, job_id: &str) -> Result<Option<ImportJob>, ContractError> {
+        validate_safe_id(tenant_id)?;
+        validate_safe_id(job_id)?;
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                let job_path = store.root().join("jobs").join(format!("{job_id}.json"));
+                if !job_path.is_file() {
+                    return Ok(None);
+                }
+                let bytes = std::fs::read(&job_path).map_err(|err| {
+                    ContractError::Validation(format!(
+                        "failed to read persisted job record '{}': {err}",
+                        job_path.display()
+                    ))
+                })?;
+                let job: ImportJob = serde_json::from_slice(&bytes).map_err(|err| {
+                    ContractError::Serialization(format!(
+                        "failed to parse persisted job record '{}': {err}",
+                        job_path.display()
+                    ))
+                })?;
+                Ok(Some(job))
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => {
+                let key = format!("tenants/{tenant_id}/jobs/{job_id}.json");
+                match store.artifacts().get_object(&key) {
+                    Ok(bytes) => {
+                        let job: ImportJob = serde_json::from_slice(&bytes).map_err(|err| {
+                            ContractError::Serialization(format!(
+                                "failed to parse persisted cloud job record '{key}': {err}"
+                            ))
+                        })?;
+                        Ok(Some(job))
+                    }
+                    Err(err) => {
+                        if err.to_string().contains("not found") {
+                            Ok(None)
+                        } else {
+                            Err(err)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Runtime configuration for the SystemCircuit HTTP v1 server.
@@ -272,6 +361,8 @@ pub struct ServerConfig {
     pub store_root: PathBuf,
     /// Optional storage URI (`file://`, `s3://`, `azblob://`, `gcs://`) or bare path overriding `store_root`.
     pub store_uri: Option<String>,
+    /// Optional event broker URI (`memory://`, `nats://`, `kafka://`, `eventhubs://`, `eventgrid://`, `sqs://`, `pubsub://`).
+    pub events_uri: Option<String>,
     /// Explicit opt-in required to bind to a non-loopback address (defaults to `false`).
     pub allow_non_loopback: bool,
     /// Authentication mode (defaults to [`AuthMode::None`]).
@@ -290,6 +381,7 @@ impl Default for ServerConfig {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
             store_root: PathBuf::from(DEFAULT_STORE_ROOT),
             store_uri: None,
+            events_uri: None,
             allow_non_loopback: false,
             auth_mode: AuthMode::None,
             api_keys_file: None,
@@ -359,37 +451,48 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), ContractError
         }
     }
 
+    if let Some(ref events_uri) = config.events_uri {
+        let broker = EventBrokerConfig::from_uri(events_uri)?;
+        let _ = open_event_publisher(&broker)?;
+    }
+
     Ok(())
+}
+
+/// Opens a [`ServerRunStore`] from either a storage URI (`file://`, `s3://`, `azblob://`, `gcs://`)
+/// or a bare local filesystem path.
+pub fn open_server_store_from_uri(uri_or_path: &str) -> Result<ServerRunStore, ContractError> {
+    if uri_or_path.contains("://") {
+        let backend = StorageBackendConfig::from_uri(uri_or_path)?;
+        return match backend {
+            StorageBackendConfig::LocalFs { root } => {
+                Ok(ServerRunStore::Local(LocalRunStore::create_or_open(root)?))
+            }
+            other => {
+                let cloud_store = open_cloud_store(&other)?;
+                #[cfg(feature = "cloud-object-store")]
+                {
+                    Ok(ServerRunStore::Cloud(Arc::new(cloud_store)))
+                }
+                #[cfg(not(feature = "cloud-object-store"))]
+                {
+                    let _ = cloud_store;
+                    Err(ContractError::Unsupported(
+                        "cloud object storage is disabled in this build".to_owned(),
+                    ))
+                }
+            }
+        };
+    }
+    Ok(ServerRunStore::Local(LocalRunStore::create_or_open(
+        PathBuf::from(uri_or_path),
+    )?))
 }
 
 /// Opens the configured [`ServerRunStore`] from `config.store_uri` (if set) or `config.store_root`.
 pub fn open_server_store(config: &ServerConfig) -> Result<ServerRunStore, ContractError> {
     if let Some(ref uri) = config.store_uri {
-        if uri.contains("://") {
-            let backend = StorageBackendConfig::from_uri(uri)?;
-            return match backend {
-                StorageBackendConfig::LocalFs { root } => {
-                    Ok(ServerRunStore::Local(LocalRunStore::create_or_open(root)?))
-                }
-                other => {
-                    let cloud_store = open_cloud_store(&other)?;
-                    #[cfg(feature = "cloud-object-store")]
-                    {
-                        Ok(ServerRunStore::Cloud(Arc::new(cloud_store)))
-                    }
-                    #[cfg(not(feature = "cloud-object-store"))]
-                    {
-                        let _ = cloud_store;
-                        Err(ContractError::Unsupported(
-                            "cloud object storage is disabled in this build".to_owned(),
-                        ))
-                    }
-                }
-            };
-        }
-        return Ok(ServerRunStore::Local(LocalRunStore::create_or_open(
-            PathBuf::from(uri),
-        )?));
+        return open_server_store_from_uri(uri);
     }
 
     Ok(ServerRunStore::Local(LocalRunStore::create_or_open(
@@ -423,7 +526,13 @@ pub async fn serve(config: ServerConfig) -> Result<(), ContractError> {
         .rate_limit
         .map(|rl| Arc::new(TokenBucketRateLimiter::new(rl.burst, rl.rps)));
 
-    let router = build_router_with_run_store(store, auth, rate_limiter);
+    let broker_config = match config.events_uri.as_deref() {
+        Some(uri) => EventBrokerConfig::from_uri(uri)?,
+        None => EventBrokerConfig::InMemory,
+    };
+    let publisher = open_event_publisher(&broker_config)?;
+
+    let router = build_router_full(store, auth, rate_limiter, publisher);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
@@ -831,6 +940,7 @@ struct AppState {
     ingest_policy: IngestPolicy,
     auth: Arc<dyn TenantAuthProvider>,
     rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
+    publisher: Arc<dyn EventPublisher>,
 }
 
 /// Builds the HTTP v1 [`Router`] backed by `store` using [`LoopbackNoAuth`] and no rate limiter.
@@ -861,6 +971,22 @@ pub fn build_router_with_run_store(
     auth: Arc<dyn TenantAuthProvider>,
     rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
 ) -> Router {
+    build_router_full(
+        store,
+        auth,
+        rate_limiter,
+        Arc::new(InMemoryEventPublisher::new()),
+    )
+}
+
+/// Builds the HTTP v1 [`Router`] backed by any [`ServerRunStore`], [`TenantAuthProvider`],
+/// optional [`TokenBucketRateLimiter`], and [`EventPublisher`].
+pub fn build_router_full(
+    store: ServerRunStore,
+    auth: Arc<dyn TenantAuthProvider>,
+    rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
+    publisher: Arc<dyn EventPublisher>,
+) -> Router {
     let ingest_policy = IngestPolicy::default();
     let max_body = ingest_policy.limits.max_payload_bytes.saturating_add(1024);
 
@@ -871,6 +997,7 @@ pub fn build_router_with_run_store(
         ingest_policy,
         auth,
         rate_limiter,
+        publisher,
     };
 
     let protected = Router::new()
@@ -1086,15 +1213,39 @@ async fn handle_post_comparison(
     Json(payload): Json<ComparisonApiRequest>,
 ) -> Result<Json<ComparisonReport>, ApiError> {
     let store = state.store.clone();
+    let publisher = Arc::clone(&state.publisher);
+    let seq = state.jobs.next_sequence();
     let tenant_id = tenant.tenant_id;
+    let baseline_run_id = payload.baseline_run_id.clone();
+    let candidate_run_id = payload.candidate_run_id.clone();
+
     let report = tokio::task::spawn_blocking(move || -> Result<ComparisonReport, ApiError> {
         let baseline_snapshots =
             load_run_snapshots_checked(&store, &tenant_id, &payload.baseline_run_id)?;
         let candidate_snapshots =
             load_run_snapshots_checked(&store, &tenant_id, &payload.candidate_run_id)?;
 
-        compare_runs(&baseline_snapshots, &candidate_snapshots, &payload.mapping)
-            .map_err(ApiError::from_contract)
+        let report = compare_runs(&baseline_snapshots, &candidate_snapshots, &payload.mapping)
+            .map_err(ApiError::from_contract)?;
+
+        let event = build_lifecycle_event(
+            format!("evt-comparison-{seq:06}"),
+            EVENT_TYPE_COMPARISON_COMPLETED,
+            &tenant_id,
+            Some(&candidate_run_id),
+            Some(format!("comparisons/{baseline_run_id}..{candidate_run_id}")),
+            serde_json::json!({
+                "report_id": report.report_id,
+                "baseline_run_id": baseline_run_id,
+                "candidate_run_id": candidate_run_id,
+                "tenant_id": tenant_id,
+                "operation_count": report.operation_comparisons.len(),
+                "warning_count": report.warnings.len(),
+            }),
+        );
+        let _ = publisher.publish(&event);
+
+        Ok(report)
     })
     .await
     .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))??;
@@ -1112,7 +1263,12 @@ async fn handle_post_simulation(
         .map_err(|err| ApiError::bad_request("INVALID_TRACE_ID", err.to_string()))?;
 
     let store = state.store.clone();
+    let publisher = Arc::clone(&state.publisher);
+    let seq = state.jobs.next_sequence();
     let tenant_id = tenant.tenant_id;
+    let run_id = payload.run_id.clone();
+    let trace_id = payload.trace_id.clone();
+
     let result = tokio::task::spawn_blocking(move || -> Result<SimulationResult, ApiError> {
         let manifest = store.read_manifest_checked(&tenant_id, &payload.run_id)?;
         let graph_key = format!("graphs/{}.json", payload.trace_id);
@@ -1130,7 +1286,26 @@ async fn handle_post_simulation(
             .read_json_artifact(&tenant_id, &payload.run_id, &graph_key)
             .map_err(ApiError::from_contract)?;
 
-        simulate(&graph, &payload.request).map_err(ApiError::from_contract)
+        let result = simulate(&graph, &payload.request).map_err(ApiError::from_contract)?;
+
+        let event = build_lifecycle_event(
+            format!("evt-simulation-{seq:06}"),
+            EVENT_TYPE_SIMULATION_COMPLETED,
+            &tenant_id,
+            Some(&run_id),
+            Some(format!("runs/{run_id}/graphs/{trace_id}")),
+            serde_json::json!({
+                "run_id": run_id,
+                "trace_id": trace_id,
+                "tenant_id": tenant_id,
+                "baseline_critical_path_ns": result.baseline_critical_path_ns,
+                "simulated_critical_path_ns": result.simulated_critical_path_ns,
+                "predicted_savings_ns": result.predicted_savings_ns,
+            }),
+        );
+        let _ = publisher.publish(&event);
+
+        Ok(result)
     })
     .await
     .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))??;
@@ -1176,7 +1351,8 @@ async fn handle_post_import(
     };
     state
         .jobs
-        .insert_queued(&tenant.tenant_id, job, idempotency_key);
+        .insert_queued(&tenant.tenant_id, job.clone(), idempotency_key);
+    persist_job_async(store.clone(), tenant.tenant_id.clone(), job).await;
 
     spawn_import_job(
         &state,
@@ -1244,7 +1420,8 @@ async fn handle_post_cloudevents(
     };
     state
         .jobs
-        .insert_queued(&tenant.tenant_id, job, idempotency_key);
+        .insert_queued(&tenant.tenant_id, job.clone(), idempotency_key);
+    persist_job_async(store.clone(), tenant.tenant_id.clone(), job).await;
 
     spawn_import_job(
         &state,
@@ -1289,6 +1466,88 @@ fn normalize_requested_format(raw: Option<&str>) -> Result<String, ApiError> {
     Ok(trimmed.to_owned())
 }
 
+async fn persist_job_async(store: ServerRunStore, tenant_id: String, job: ImportJob) {
+    let _ = tokio::task::spawn_blocking(move || store.persist_job(&tenant_id, &job)).await;
+}
+
+fn persist_and_publish_import_outcome(
+    store: &ServerRunStore,
+    publisher: &Arc<dyn EventPublisher>,
+    tenant_id: &str,
+    job_id: &str,
+    run_id: &str,
+    outcome: &Result<Vec<String>, ContractError>,
+) {
+    match outcome {
+        Ok(trace_ids) => {
+            let completed = ImportJob {
+                job_id: job_id.to_owned(),
+                run_id: run_id.to_owned(),
+                status: ImportJobStatus::Succeeded,
+                trace_ids: trace_ids.clone(),
+                error: None,
+            };
+            let _ = store.persist_job(tenant_id, &completed);
+            let event = build_lifecycle_event(
+                format!("evt-import-{job_id}"),
+                EVENT_TYPE_RUN_IMPORTED,
+                tenant_id,
+                Some(run_id),
+                Some(format!("runs/{run_id}")),
+                serde_json::json!({
+                    "job_id": job_id,
+                    "run_id": run_id,
+                    "tenant_id": tenant_id,
+                    "trace_ids": trace_ids,
+                }),
+            );
+            let _ = publisher.publish(&event);
+        }
+        Err(err) => {
+            persist_and_publish_import_failure(
+                store,
+                publisher,
+                tenant_id,
+                job_id,
+                run_id,
+                &err.to_string(),
+            );
+        }
+    }
+}
+
+fn persist_and_publish_import_failure(
+    store: &ServerRunStore,
+    publisher: &Arc<dyn EventPublisher>,
+    tenant_id: &str,
+    job_id: &str,
+    run_id: &str,
+    err_msg: &str,
+) {
+    let failed = ImportJob {
+        job_id: job_id.to_owned(),
+        run_id: run_id.to_owned(),
+        status: ImportJobStatus::Failed,
+        trace_ids: Vec::new(),
+        error: Some(err_msg.to_owned()),
+    };
+    let _ = store.persist_job(tenant_id, &failed);
+    let event = build_lifecycle_event(
+        format!("evt-import-failed-{job_id}"),
+        EVENT_TYPE_IMPORT_FAILED,
+        tenant_id,
+        Some(run_id),
+        Some(format!("jobs/{job_id}")),
+        serde_json::json!({
+            "job_id": job_id,
+            "run_id": run_id,
+            "tenant_id": tenant_id,
+            "error": err_msg,
+        }),
+    );
+    let _ = publisher.publish(&event);
+}
+
 fn spawn_import_job(
     state: &AppState,
     store: ServerRunStore,
@@ -1300,18 +1559,33 @@ fn spawn_import_job(
 ) {
     let jobs = state.jobs.clone();
     let policy = state.ingest_policy.clone();
+    let publisher = Arc::clone(&state.publisher);
 
     tokio::spawn(async move {
+        let store_for_task = store.clone();
         let tenant_for_task = tenant_id.clone();
+        let run_id_for_task = run_id.clone();
+        let job_id_for_task = job_id.clone();
+        let publisher_for_task = Arc::clone(&publisher);
+
         let result = tokio::task::spawn_blocking(move || {
-            ingest_and_store_with_format(
-                &store,
+            let outcome = ingest_and_store_with_format(
+                &store_for_task,
                 &tenant_for_task,
                 &policy,
                 &payload_bytes,
                 &format,
-                &run_id,
-            )
+                &run_id_for_task,
+            );
+            persist_and_publish_import_outcome(
+                &store_for_task,
+                &publisher_for_task,
+                &tenant_for_task,
+                &job_id_for_task,
+                &run_id_for_task,
+                &outcome,
+            );
+            outcome
         })
         .await;
 
@@ -1319,11 +1593,23 @@ fn spawn_import_job(
             Ok(Ok(trace_ids)) => jobs.mark_succeeded(&tenant_id, &job_id, trace_ids),
             Ok(Err(err)) => jobs.mark_failed(&tenant_id, &job_id, err.to_string()),
             Err(join_err) => {
-                jobs.mark_failed(
-                    &tenant_id,
-                    &job_id,
-                    format!("import task failed: {join_err}"),
-                );
+                let err_msg = format!("import task failed: {join_err}");
+                let tenant_clone = tenant_id.clone();
+                let job_id_clone = job_id.clone();
+                let run_id_clone = run_id.clone();
+                let err_clone = err_msg.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    persist_and_publish_import_failure(
+                        &store,
+                        &publisher,
+                        &tenant_clone,
+                        &job_id_clone,
+                        &run_id_clone,
+                        &err_clone,
+                    );
+                })
+                .await;
+                jobs.mark_failed(&tenant_id, &job_id, err_msg);
             }
         }
     });
@@ -1337,9 +1623,22 @@ async fn handle_get_job(
     validate_safe_id(&job_id)
         .map_err(|err| ApiError::bad_request("INVALID_JOB_ID", err.to_string()))?;
 
-    let job = state
-        .jobs
-        .get(&tenant.tenant_id, &job_id)
+    if let Some(job) = state.jobs.get(&tenant.tenant_id, &job_id) {
+        return Ok(Json(job));
+    }
+
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let job_id_for_task = job_id.clone();
+    let persisted =
+        tokio::task::spawn_blocking(move || store.load_job(&tenant_id, &job_id_for_task))
+            .await
+            .map_err(|err| {
+                ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}"))
+            })?
+            .map_err(ApiError::from_contract)?;
+
+    let job = persisted
         .ok_or_else(|| ApiError::not_found("JOB_NOT_FOUND", format!("job '{job_id}' not found")))?;
 
     Ok(Json(job))
@@ -1443,18 +1742,33 @@ async fn handle_post_otlp_traces(
     let content_type = extract_optional_header(&headers, CONTENT_TYPE.as_str())?;
 
     let policy = state.ingest_policy.clone();
+    let publisher = Arc::clone(&state.publisher);
     let run_id_for_task = run_id.clone();
     let tenant_id = tenant.tenant_id;
 
     let ingest_res = tokio::task::spawn_blocking(move || {
-        ingest_and_store(
+        let trace_ids = ingest_and_store(
             &store,
             &tenant_id,
             &policy,
             &body,
             content_type.as_deref(),
             &run_id_for_task,
-        )
+        )?;
+        let event = build_lifecycle_event(
+            format!("evt-otlp-{seq:06}"),
+            EVENT_TYPE_RUN_IMPORTED,
+            &tenant_id,
+            Some(&run_id_for_task),
+            Some(format!("runs/{run_id_for_task}")),
+            serde_json::json!({
+                "run_id": run_id_for_task,
+                "tenant_id": tenant_id,
+                "trace_ids": trace_ids,
+            }),
+        );
+        let _ = publisher.publish(&event);
+        Ok::<Vec<String>, ContractError>(trace_ids)
     })
     .await
     .map_err(|err| {
