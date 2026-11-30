@@ -41,7 +41,8 @@
 ### Corrections to the original report
 
 - **Licenses (Section 2):** not every license was already allowed. `webpki-roots` is `CDLA-Permissive-2.0`, which is now explicitly allowed in `deny.toml`. The original `deny.toml` failed to parse, so the gate never actually ran.
-- **Native code:** the `sqs` feature pulls `aws-lc-sys`, which compiles C code (needs a C compiler; the Docker builder installs cmake and clang).
+- **Native code:** `aws-lc-sys` (C code; needs a C compiler — the Docker builder installs cmake and clang) is pulled by `sqs` (AWS SDK) and by `reqwest` 0.13's `rustls` provider (`eventgrid`, `pubsub`, `oidc`, cloud storage).
+- **Advisories (found by the first GitHub CI run):** with all features enabled, `rskafka` 0.5 (rustls 0.21 / rustls-webpki 0.101), `async-nats` 0.38 (rustls-webpki 0.102) and `object_store` 0.11 (quick-xml 0.37) pulled crates with published vulnerabilities. Upgraded to `rskafka` 0.6, `async-nats` 0.53, `object_store` 0.14 and `reqwest` 0.13; `cargo deny --all-features` now passes. `deny.toml` scopes the `reqwest` ban to `systemcircuit-server` / `object_store` (CI separately asserts the default build has no network crates) and reports unmaintained crates only for direct dependencies (`chrono`, `humantime` arrive transitively). All emulator tests were re-run and pass on the upgraded crates.
 - **MSRV:** the locked `aws-sdk-sqs` / `aws-smithy-*` crates need rustc 1.94+. `rust-version = "1.89"` holds for the default build only.
 - **"tested-against-emulator" in Section 1** often meant in-process tests (an Axum router or in-memory `object_store`). The emulator results above replace those labels.
 - **CI:** the integration and Helm jobs had never run; `ci.yml` triggered only on `main`.
@@ -96,7 +97,7 @@ Status legend per `CLOUD-BUILD-PROMPT.md`:
 
 ## 2. New Cargo Dependencies & License Audit
 
-All licenses below were verified directly via `cargo metadata --all-features --format-version 1`. *(Corrected in Section 0: `webpki-roots` is `CDLA-Permissive-2.0`, and `sqs` pulls the C-compiling `aws-lc-sys`.)* No OpenSSL or copyleft crates were added.
+All licenses below were verified directly via `cargo metadata --all-features --format-version 1`. *(Corrected in Section 0: `webpki-roots` is `CDLA-Permissive-2.0`, and `aws-lc-sys` (C) is pulled by `sqs` and reqwest's TLS provider.)* No OpenSSL or copyleft crates were added.
 
 | Crate | Resolved Version | Verified SPDX License | Scope / Cargo Feature(s) | Crate(s) |
 |---|---|---|---|---|

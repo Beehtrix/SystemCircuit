@@ -249,7 +249,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
+          # The action defaults to --all-features, so the opt-in cloud dependency graph is audited too.
           command: check advisories licenses bans sources
+      - name: Default build has no network or cloud crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree=$(cargo tree -e normal -p systemcircuit-cli --prefix none)
+          if echo "$tree" | grep -E '^(reqwest|hyper-rustls|rustls|object_store|aws-[a-z-]+|async-nats|rskafka|jsonwebtoken) v'; then
+            echo "::error::network/cloud crates leaked into the default systemcircuit-cli build"
+            exit 1
+          fi
+          echo "default build is offline"
       - name: Generate CycloneDX SBOM
         run: |
           cargo install cargo-cyclonedx --locked

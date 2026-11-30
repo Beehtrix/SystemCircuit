@@ -45,11 +45,11 @@ The default build (`cargo build -p systemcircuit-cli`) stays **100% offline** wi
 | `nats` | `server`, `cli` | `async-nats` (`ring`), `futures-util` | NATS / JetStream publisher & `sc worker` consumer |
 | `kafka` | `server`, `cli` | `rskafka` (`transport-tls`, pure-Rust) | Apache Kafka / Redpanda publisher & `sc worker` consumer |
 | `eventhubs` | `server`, `cli` | Reuses `kafka` (`rskafka`) | Azure Event Hubs Kafka-compatible endpoint |
-| `eventgrid` | `server`, `cli` | `reqwest` (`rustls-tls`) | Azure Event Grid CloudEvents v1.0 HTTPS push publisher |
+| `eventgrid` | `server`, `cli` | `reqwest` 0.13 (`rustls`) | Azure Event Grid CloudEvents v1.0 HTTPS push publisher |
 | `sqs` | `server`, `cli` | `aws-config`, `aws-sdk-sqs` | AWS SQS publisher & `sc worker` consumer |
-| `pubsub` | `server`, `cli` | `reqwest` (`rustls-tls`), `base64` | GCP Pub/Sub REST publisher & `sc worker` consumer |
+| `pubsub` | `server`, `cli` | `reqwest` 0.13 (`rustls`), `base64` | GCP Pub/Sub REST publisher & `sc worker` consumer |
 | `event-buses` | `server`, `cli` | Umbrella: `nats`, `kafka`, `eventhubs`, `eventgrid`, `sqs`, `pubsub` | All cloud event bus backends |
-| `oidc` | `server`, `cli` | `jsonwebtoken`, `reqwest` (`rustls-tls`) | OIDC Discovery + JWKS RS256/ES256 JWT authentication |
+| `oidc` | `server`, `cli` | `jsonwebtoken`, `reqwest` 0.13 (`rustls`) | OIDC Discovery + JWKS RS256/ES256 JWT authentication |
 
 Attempting to use a backend URI whose Cargo feature was not compiled in fails cleanly with an explicit `Unsupported` error naming the exact feature to enable.
 

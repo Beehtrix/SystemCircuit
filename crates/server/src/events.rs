@@ -690,27 +690,28 @@ fn eventhubs_target(namespace: &str) -> Result<KafkaTarget, ContractError> {
     })
 }
 
-/// rustls 0.21 client config (the version `rskafka` 0.5 uses) trusting the OS root store.
+/// rustls client config for Kafka TLS trusting the OS root store, with the `ring` provider
+/// pinned explicitly (several crypto providers are linked when all cloud features are enabled).
 #[cfg(feature = "kafka")]
-fn kafka_tls_config() -> Result<Arc<rustls_021::ClientConfig>, ContractError> {
-    let mut roots = rustls_021::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs().map_err(|err| {
-        ContractError::Validation(format!(
-            "failed to load OS root certificates for Kafka TLS: {err}"
-        ))
-    })?;
-    for cert in native {
-        let _ = roots.add(&rustls_021::Certificate(cert.as_ref().to_vec()));
+fn kafka_tls_config() -> Result<Arc<rustls::ClientConfig>, ContractError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for err in &native.errors {
+        eprintln!("systemcircuit: skipping unreadable OS root certificate: {err}");
     }
+    let (_added, _ignored) = roots.add_parsable_certificates(native.certs);
     if roots.is_empty() {
         return Err(ContractError::Validation(
             "no OS root certificates available for Kafka TLS (install ca-certificates)".to_owned(),
         ));
     }
-    let config = rustls_021::ClientConfig::builder()
-        .with_safe_defaults()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| ContractError::Validation(format!("invalid Kafka TLS configuration: {err}")))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     Ok(Arc::new(config))
 }
 
@@ -730,10 +731,9 @@ async fn build_kafka_client(
         builder = builder.tls_config(kafka_tls_config()?);
     }
     if let Some((ref username, ref password)) = target.security.sasl_plain {
-        builder = builder.sasl_config(rskafka::client::SaslConfig::Plain {
-            username: username.clone(),
-            password: password.clone(),
-        });
+        builder = builder.sasl_config(rskafka::client::SaslConfig::Plain(
+            rskafka::client::Credentials::new(username.clone(), password.clone()),
+        ));
     }
     let brokers = target.brokers.clone();
     with_timeout("Kafka connect", async move {

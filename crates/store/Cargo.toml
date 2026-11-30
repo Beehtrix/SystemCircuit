@@ -24,5 +24,9 @@ systemcircuit-contracts = { path = "../contracts" }
 thiserror = { workspace = true }
 tokio = { workspace = true, optional = true }
 
+[dev-dependencies]
+# `LocalFileSystem` (used by the object_store adapter tests) is behind the `fs` feature.
+object_store = { workspace = true, features = ["fs"] }
+
 [lints]
 workspace = true

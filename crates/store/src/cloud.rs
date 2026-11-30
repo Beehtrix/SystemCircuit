@@ -24,7 +24,7 @@ use futures_util::TryStreamExt;
 #[cfg(feature = "cloud-object-store")]
 use object_store::path::Path as ObjectPath;
 #[cfg(feature = "cloud-object-store")]
-use object_store::{ObjectStore, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 #[cfg(feature = "cloud-object-store")]
 use systemcircuit_contracts::{canonical_json_bytes, ArtifactHash};
 
