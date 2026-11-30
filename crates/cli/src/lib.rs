@@ -27,7 +27,8 @@ use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{AdapterRegistry, IngestPolicy, DEFAULT_MAX_PAYLOAD_BYTES};
 use systemcircuit_server::{
     registered_plugins, run_worker, serve as serve_http, validate_server_config, AuthMode,
-    RateLimitConfig, ServerConfig, WorkerConfig,
+    OidcConfig, RateLimitConfig, ServerConfig, WorkerConfig, DEFAULT_OIDC_SCOPES_CLAIM,
+    DEFAULT_OIDC_TENANT_CLAIM,
 };
 pub use systemcircuit_server::{PluginsResponse, WorkerSummary};
 use systemcircuit_simulation::{prune_for_display, simulate, PrunedGraphView};
@@ -203,6 +204,18 @@ pub enum Commands {
         /// Path to JSON file mapping SHA-256 API key hashes to tenant contexts (required for `--auth bearer`).
         #[arg(long)]
         api_keys_file: Option<PathBuf>,
+        /// OIDC issuer URL (required for `--auth oidc`).
+        #[arg(long)]
+        oidc_issuer: Option<String>,
+        /// Expected OIDC JWT audience (`aud`) claim (required for `--auth oidc`).
+        #[arg(long)]
+        oidc_audience: Option<String>,
+        /// OIDC JWT claim name carrying the SystemCircuit tenant identifier.
+        #[arg(long, default_value = DEFAULT_OIDC_TENANT_CLAIM)]
+        oidc_tenant_claim: String,
+        /// OIDC JWT claim name carrying authorization scopes.
+        #[arg(long, default_value = DEFAULT_OIDC_SCOPES_CLAIM)]
+        oidc_scopes_claim: String,
         /// Optional per-tenant steady-state rate limit in requests per second.
         #[arg(long)]
         rate_limit_rps: Option<u64>,
@@ -479,6 +492,10 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             allow_non_loopback,
             auth,
             api_keys_file,
+            oidc_issuer,
+            oidc_audience,
+            oidc_tenant_claim,
+            oidc_scopes_claim,
             rate_limit_rps,
             rate_limit_burst,
             insecure_no_auth,
@@ -494,6 +511,27 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             } else {
                 (PathBuf::from(store), None)
             };
+            let oidc = match (oidc_issuer, oidc_audience) {
+                (Some(issuer_url), Some(audience)) => {
+                    let mut cfg = OidcConfig::new(issuer_url, audience);
+                    cfg.tenant_claim = oidc_tenant_claim;
+                    cfg.scopes_claim = oidc_scopes_claim;
+                    Some(cfg)
+                }
+                (Some(issuer_url), None) => {
+                    let mut cfg = OidcConfig::new(issuer_url, String::new());
+                    cfg.tenant_claim = oidc_tenant_claim;
+                    cfg.scopes_claim = oidc_scopes_claim;
+                    Some(cfg)
+                }
+                (None, Some(audience)) => {
+                    let mut cfg = OidcConfig::new(String::new(), audience);
+                    cfg.tenant_claim = oidc_tenant_claim;
+                    cfg.scopes_claim = oidc_scopes_claim;
+                    Some(cfg)
+                }
+                (None, None) => None,
+            };
             let config = ServerConfig {
                 bind_addr,
                 store_root,
@@ -502,6 +540,7 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
                 allow_non_loopback,
                 auth_mode,
                 api_keys_file,
+                oidc,
                 insecure_no_auth,
                 rate_limit,
             };

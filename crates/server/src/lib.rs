@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod events;
+pub mod oidc;
 pub mod spi;
 
 pub use events::{
@@ -16,6 +17,12 @@ pub use events::{
     InMemoryEventPublisher, WorkerConfig, WorkerSummary, EVENT_SOURCE,
     EVENT_TYPE_COMPARISON_COMPLETED, EVENT_TYPE_IMPORT_FAILED, EVENT_TYPE_RUN_IMPORTED,
     EVENT_TYPE_SIMULATION_COMPLETED,
+};
+#[cfg(feature = "oidc")]
+pub use oidc::OidcJwtAuth;
+pub use oidc::{
+    OidcConfig, DEFAULT_OIDC_CLOCK_LEEWAY_SECS, DEFAULT_OIDC_JWKS_CACHE_TTL_SECS,
+    DEFAULT_OIDC_SCOPES_CLAIM, DEFAULT_OIDC_TENANT_CLAIM,
 };
 pub use spi::{
     constant_time_eq, BearerApiKeyAuth, CloudEventV1, EventBrokerConfig, HashedBearerApiKeyAuth,
@@ -87,7 +94,7 @@ pub enum AuthMode {
     None,
     /// Static Bearer API key authentication backed by SHA-256 hashed keys.
     Bearer,
-    /// OIDC / JWT authentication (implemented in Phase 4 behind `--features oidc`).
+    /// OIDC / JWT authentication (requires Cargo feature `oidc`).
     Oidc,
 }
 
@@ -369,6 +376,8 @@ pub struct ServerConfig {
     pub auth_mode: AuthMode,
     /// Path to JSON file containing SHA-256 hashed API keys (required when `auth_mode == AuthMode::Bearer`).
     pub api_keys_file: Option<PathBuf>,
+    /// OIDC / JWT authentication settings (required when `auth_mode == AuthMode::Oidc`).
+    pub oidc: Option<OidcConfig>,
     /// Explicit opt-in allowing non-loopback bind with `AuthMode::None` (logs a loud warning).
     pub insecure_no_auth: bool,
     /// Optional per-tenant token-bucket rate limit (`None` = unlimited for local/test defaults).
@@ -385,6 +394,7 @@ impl Default for ServerConfig {
             allow_non_loopback: false,
             auth_mode: AuthMode::None,
             api_keys_file: None,
+            oidc: None,
             insecure_no_auth: false,
             rate_limit: None,
         }
@@ -431,9 +441,19 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), ContractError
             }
         }
         AuthMode::Oidc => {
-            return Err(ContractError::Unsupported(
-                "OIDC auth requires Phase 4 (--features oidc)".to_owned(),
-            ));
+            let oidc_cfg = config.oidc.as_ref().ok_or_else(|| {
+                ContractError::Validation(
+                    "--oidc-issuer and --oidc-audience are required when --auth oidc is configured"
+                        .to_owned(),
+                )
+            })?;
+            oidc_cfg.validate()?;
+            #[cfg(not(feature = "oidc"))]
+            {
+                return Err(ContractError::Unsupported(
+                    "OIDC auth requires Cargo feature `oidc`".to_owned(),
+                ));
+            }
         }
     }
 
@@ -516,9 +536,22 @@ pub async fn serve(config: ServerConfig) -> Result<(), ContractError> {
             Arc::new(HashedBearerApiKeyAuth::from_json_file(keys_path)?)
         }
         AuthMode::Oidc => {
-            return Err(ContractError::Unsupported(
-                "OIDC auth requires Phase 4 (--features oidc)".to_owned(),
-            ));
+            #[cfg(feature = "oidc")]
+            {
+                let oidc_cfg = config.oidc.clone().ok_or_else(|| {
+                    ContractError::Validation(
+                        "--oidc-issuer and --oidc-audience are required when --auth oidc is configured"
+                            .to_owned(),
+                    )
+                })?;
+                Arc::new(OidcJwtAuth::new(oidc_cfg)?)
+            }
+            #[cfg(not(feature = "oidc"))]
+            {
+                return Err(ContractError::Unsupported(
+                    "OIDC auth requires Cargo feature `oidc`".to_owned(),
+                ));
+            }
         }
     };
 
@@ -1039,7 +1072,7 @@ async fn auth_and_rate_limit_middleware(
 ) -> Response {
     let auth_header = match req.headers().get(AUTHORIZATION) {
         Some(value) => match value.to_str() {
-            Ok(text) => Some(text),
+            Ok(text) => Some(text.to_owned()),
             Err(_) => {
                 return unauthorized_response(
                     "Authorization header contains invalid UTF-8/ASCII bytes",
@@ -1049,9 +1082,17 @@ async fn auth_and_rate_limit_middleware(
         None => None,
     };
 
-    let tenant = match state.auth.authenticate(auth_header) {
-        Ok(ctx) => ctx,
-        Err(err) => return unauthorized_response(&err.to_string()),
+    let auth_provider = Arc::clone(&state.auth);
+    let tenant = match tokio::task::spawn_blocking(move || {
+        auth_provider.authenticate(auth_header.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(ctx)) => ctx,
+        Ok(Err(err)) => return unauthorized_response(&err.to_string()),
+        Err(err) => {
+            return unauthorized_response(&format!("authentication task failed: {err}"));
+        }
     };
 
     if let Err(err) = validate_safe_id(&tenant.tenant_id) {

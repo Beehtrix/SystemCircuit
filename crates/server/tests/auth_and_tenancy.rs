@@ -282,15 +282,31 @@ fn validate_server_config_enforces_fail_closed_auth_and_bind_policies() {
         Err(ContractError::Validation(_))
     ));
 
-    // 7. AuthMode::Oidc -> Unsupported error (Phase 4).
-    let cfg_oidc = ServerConfig {
+    // 7. AuthMode::Oidc without OidcConfig -> Validation error; with valid OidcConfig -> feature-gated.
+    let cfg_oidc_missing = ServerConfig {
         auth_mode: AuthMode::Oidc,
         ..ServerConfig::default()
     };
     assert!(matches!(
-        validate_server_config(&cfg_oidc),
+        validate_server_config(&cfg_oidc_missing),
+        Err(ContractError::Validation(_))
+    ));
+
+    let cfg_oidc_valid = ServerConfig {
+        auth_mode: AuthMode::Oidc,
+        oidc: Some(systemcircuit_server::OidcConfig::new(
+            "https://issuer.example.com",
+            "systemcircuit-api",
+        )),
+        ..ServerConfig::default()
+    };
+    #[cfg(not(feature = "oidc"))]
+    assert!(matches!(
+        validate_server_config(&cfg_oidc_valid),
         Err(ContractError::Unsupported(_))
     ));
+    #[cfg(feature = "oidc")]
+    assert!(validate_server_config(&cfg_oidc_valid).is_ok());
 
     // 8. Zero rate limit -> Validation error.
     let cfg_zero_rl = ServerConfig {

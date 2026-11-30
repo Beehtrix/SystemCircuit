@@ -1192,14 +1192,43 @@ fn serve_fail_closed_auth_and_rate_limit_flags() {
         "stderr must mention --api-keys-file, got: {stderr}"
     );
 
-    // 3. --auth oidc -> FAIL (Phase 4).
+    // 3a. --auth oidc without --oidc-issuer / --oidc-audience -> FAIL validation.
     let out = run_sc(&["serve", "--auth", "oidc", "--store", store_str]);
-    assert!(!out.status.success(), "sc serve --auth oidc MUST fail");
+    assert!(
+        !out.status.success(),
+        "sc serve --auth oidc without issuer/audience MUST fail"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("Phase 4"),
-        "stderr must mention Phase 4 for OIDC, got: {stderr}"
+        stderr.contains("--oidc-issuer") && stderr.contains("--oidc-audience"),
+        "stderr must mention --oidc-issuer and --oidc-audience, got: {stderr}"
     );
+
+    // 3b. --auth oidc with issuer & audience when `oidc` feature is disabled -> clear feature-off error.
+    #[cfg(not(feature = "oidc"))]
+    {
+        let out = run_sc(&[
+            "serve",
+            "--auth",
+            "oidc",
+            "--oidc-issuer",
+            "https://issuer.example.com",
+            "--oidc-audience",
+            "systemcircuit-api",
+            "--store",
+            store_str,
+        ]);
+        assert!(
+            !out.status.success(),
+            "sc serve --auth oidc MUST fail when oidc feature is disabled"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("oidc"),
+            "stderr must name Cargo feature `oidc`, got: {stderr}"
+        );
+    }
 
     // 4. --rate-limit-burst without --rate-limit-rps -> FAIL.
     let out = run_sc(&["serve", "--rate-limit-burst", "10", "--store", store_str]);

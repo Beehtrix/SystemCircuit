@@ -40,6 +40,7 @@ eventgrid = ["systemcircuit-server/eventgrid"]
 sqs = ["systemcircuit-server/sqs"]
 pubsub = ["systemcircuit-server/pubsub"]
 event-buses = ["systemcircuit-server/event-buses"]
+oidc = ["systemcircuit-server/oidc"]
 
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }
