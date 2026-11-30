@@ -17,8 +17,8 @@ Every external integration boundary in SystemCircuit is isolated behind a narrow
 | # | SPI | Purpose | Providers & Verification Status |
 |---|---|---|---|
 | 1 | `TelemetryAdapter` | Normalizes incoming telemetry into canonical `SpanRecord` / `GraphSnapshot` v1 with deterministic PII scrubbing and clock-quality tracking. | **Verified locally**: OTLP/HTTP Protobuf + Gzip (`/v1/traces`), OTLP/JSON, and JSON trace-export importers for Datadog, Elastic, Grafana Tempo, Chronicle, New Relic, Kusto, and Splunk. |
-| 2 | `ArtifactStore` & `MetadataIndex` | Content-addressed, SHA-256 verified persistence for raw run artifacts, `GraphSnapshot`s, and run manifests partitioned by tenant and safe `run_id`. | **Verified locally**: `local` (filesystem), `in_memory`, `object_store` in-memory/local-FS. **Opt-in Cargo feature (unit-tested locally; CI `SC_IT_*` emulator tests)**: `aws_s3`, `s3_compatible` (MinIO/Ceph/R2), `azure_blob`, `gcp_gcs`. |
-| 3 | `EventPublisher`, `JobQueue` & CloudEvents v1.0 | Publishes lifecycle CloudEvents v1.0, persists `ImportJob` records across restarts, and decouples ingestion via `sc worker`. | **Verified locally**: `in_memory`, persistent `ImportJob` store, `azure_event_grid` (local Axum mock HTTP server). **Opt-in Cargo feature (unit-tested locally; CI `SC_IT_*` emulator tests)**: `nats`, `kafka` (`rskafka`), `azure_event_hubs`, `aws_sqs`, `gcp_pubsub`. |
+| 2 | `ArtifactStore` & `MetadataIndex` | Content-addressed, SHA-256 verified persistence for raw run artifacts, `GraphSnapshot`s, and run manifests partitioned by tenant and safe `run_id`. | **Verified locally**: `local` (filesystem), `in_memory`, `object_store` in-memory/local-FS. **Opt-in Cargo features, verified against emulators** (`cloud_object_store_it`): `aws_s3` / `s3_compatible` (LocalStack S3), `azure_blob` (Azurite), `gcp_gcs` (fake-gcs-server, `tustvold/` fork). Not yet run against the real AWS / Azure / GCP services. |
+| 3 | `EventPublisher`, `JobQueue` & CloudEvents v1.0 | Publishes lifecycle CloudEvents v1.0, persists `ImportJob` records across restarts, and decouples ingestion via `sc worker`. | **Verified locally**: `in_memory`, persistent `ImportJob` store, `azure_event_grid` (local Axum mock HTTP server). **Opt-in Cargo features, verified against emulators** (`event_buses_it`: import, lifecycle-event skip, duplicate redelivery, no re-read after ack, separate events destination): `nats` (NATS JetStream), `kafka` (Redpanda), `aws_sqs` (LocalStack), `gcp_pubsub` (Pub/Sub emulator). `azure_event_hubs`: code path verified against Redpanda over plaintext; the TLS + SASL/PLAIN connection to real Azure Event Hubs is implemented but **not yet tested**. |
 | 4 | `TenantAuthProvider` & `RateLimiter` | Authenticates callers, resolves tenant isolation scopes, and enforces per-tenant RPS / burst quotas before payload decoding. | **Verified locally**: `none` (`LoopbackNoAuth`, local dev only), `bearer` (`BearerApiKeyAuth`, SHA-256 constant-time), `oidc` (`OidcJwtAuth`, RS256/ES256 JWKS discovery & rotation against local Axum JWKS server), and `TokenBucketRateLimiter`. |
 | 5 | `ExperimentRunner` | Policy-gated controlled experiment planner and executor with explicit blast-radius budgets, expiry timestamps, and deterministic rollback triggers. | **Verified locally**: Local dry-run / canary manifest runner (`crates/experiments`). |
 | 6 | `ExternalLogLink` | Correlates any SystemCircuit trace or critical-path span directly to raw logs in the team's existing observability/SIEM platform without duplicating log storage. | **Verified locally**: `datadog`, `elastic` (Kibana), `grafana`, `chronicle`, `newrelic`, `kusto` (ADX), `splunk` (`ui/src/logLinks.ts`). |
@@ -72,10 +72,21 @@ Attempting to use a backend URI whose Cargo feature was not compiled in fails cl
 | `--oidc-scopes-claim <NAME>` | `scope` | JWT claim carrying authorization scopes (space-delimited string or JSON array). |
 | `--rate-limit-rps <U64>` | *(unlimited)* | Per-tenant steady-state token-bucket rate limit in requests/second. |
 | `--rate-limit-burst <U64>` | `= rps` | Per-tenant token-bucket burst capacity (defaults to `--rate-limit-rps` if omitted). |
+| `--require-scopes` | `false` | Enforce `runs:read` (GET) / `runs:write` (POST) scopes; `runs:*` or `*` grant both. Off by default: any authenticated principal has full access to its own tenant. |
 | `--insecure-no-auth` | `false` | Explicit override permitting `--allow-non-loopback` with `--auth none` (logs a loud security warning). |
 
 ### `sc worker` (Pull-Based Ingest Consumer)
 Consumes telemetry payloads or CloudEvents from a pull-based broker (`memory://`, `nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`) and imports them through the bounded `ingest` pipeline with the same `IngestLimits` and sensitive-key redaction as `sc serve`.
+
+**Delivery semantics**
+
+- **Separate destinations**: the worker reads `--from` and publishes `run.imported` / `import.failed` to `--events`. It refuses to start if both point at the same topic, queue, or subject.
+- **No feedback loop**: SystemCircuit lifecycle CloudEvents (`io.systemcircuit.run.imported`, `.comparison.completed`, `.simulation.completed`, `.import.failed`) found on `--from` are acknowledged and skipped, never ingested. `POST /v1/events/cloudevents` rejects them with `400 LIFECYCLE_EVENT_NOT_INGESTIBLE`. Send telemetry as `io.systemcircuit.trace.ingest` (or any non-SystemCircuit type), or as a raw payload.
+- **Tenant**: every message is imported into `--tenant`. A message whose `systemcircuittenantid` names a different tenant is rejected.
+- **Acknowledgement**: a message is acknowledged only after its run is stored, or when it is permanently invalid (an `import.failed` event is published). Storage failures are left unacknowledged for redelivery (SQS: visibility timeout; Pub/Sub: nack; JetStream: nak with delay; Kafka: the partition retries with 1s..60s backoff). Configure a DLQ / dead-letter topic / redrive policy to cap retries.
+- **Duplicates**: without an explicit `systemcircuitrunid`, the run ID is derived from the payload's SHA-256, so redeliveries are detected and acknowledged as duplicates.
+- **NATS** uses JetStream (server must run with `-js`): streams are created per subject and the worker uses a durable pull consumer `systemcircuit-worker-<subject>`.
+- **Kafka / Event Hubs** read every partition. Offsets are stored by SystemCircuit in the run store (`.worker-state/` locally, `worker-state/` in object stores) keyed by `group_id` / `consumer_group`, not committed to the broker. **Run one worker replica per group.** The topic must already exist.
 
 > **Azure Event Grid is push-only**: `sc worker --from eventgrid://...` rejects push-only Event Grid URIs with a clear message instructing operators to target `POST /v1/events/cloudevents` on `sc serve` instead.
 
@@ -85,6 +96,7 @@ Consumes telemetry payloads or CloudEvents from a pull-based broker (`memory://`
 | `--store <URI-or-PATH>` | `.systemcircuit/runs` | Destination run store path or cloud storage URI. |
 | `--tenant <ID>` | `local` | Target tenant identifier (`^[A-Za-z0-9._-]+$`). |
 | `--format <FMT>` | `auto` | Telemetry adapter format (`auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`, `splunk`, `chronicle`). |
+| `--events <URI>` | `memory://` | Where lifecycle CloudEvents are published. Must differ from `--from`. |
 | `--max-messages <N>` | *(unbounded)* | Optional maximum message count to consume before exiting cleanly. |
 
 ---
@@ -94,14 +106,18 @@ Consumes telemetry payloads or CloudEvents from a pull-based broker (`memory://`
 | Variable | Used By | Purpose |
 |---|---|---|
 | `SYSTEMCIRCUIT_EVENTGRID_KEY` | `eventgrid` | Azure Event Grid topic SAS key sent as `aeg-sas-key` header. |
-| `SYSTEMCIRCUIT_EVENTGRID_TOKEN` | `eventgrid` | Azure AD Bearer token for Event Grid (alternative to `SYSTEMCIRCUIT_EVENTGRID_KEY`). |
+| `SYSTEMCIRCUIT_EVENTGRID_TOKEN` | `eventgrid` | Entra ID bearer token for Event Grid (alternative to `SYSTEMCIRCUIT_EVENTGRID_KEY`). Not refreshed: it stops working when it expires (~1 hour); prefer the access key. |
 | `PUBSUB_EMULATOR_HOST` | `pubsub` | Base host:port for GCP Pub/Sub emulator (e.g. `127.0.0.1:8085`, uses HTTP without OAuth). |
-| `GOOGLE_OAUTH_ACCESS_TOKEN` | `pubsub` | OAuth2 Bearer access token for live GCP Pub/Sub REST calls. |
+| `GOOGLE_OAUTH_ACCESS_TOKEN` | `pubsub` | Static OAuth2 access token (expires after ~1 hour; not refreshed). When unset (and no emulator), tokens come from the GCE/GKE metadata server (Workload Identity) and are refreshed automatically. |
+| `GCE_METADATA_HOST` | `pubsub` | Metadata server host override (default `metadata.google.internal`). |
 | `AWS_ENDPOINT_URL` | `sqs` | Custom AWS endpoint URL (e.g. `http://127.0.0.1:4566` for LocalStack). |
-| `SYSTEMCIRCUIT_EVENTHUBS_BROKER` | `eventhubs` | Optional Kafka-protocol broker override for Event Hubs emulator testing. |
+| `SYSTEMCIRCUIT_EVENTHUBS_CONNECTION_STRING` | `eventhubs` | **Required** for real Azure Event Hubs: SASL/PLAIN password (username `$ConnectionString`) over TLS to `<namespace>.servicebus.windows.net:9093`. |
+| `SYSTEMCIRCUIT_EVENTHUBS_BROKER` | `eventhubs` | Broker override for the Event Hubs emulator (plaintext unless `SYSTEMCIRCUIT_EVENTHUBS_TLS=1`). |
+| `SYSTEMCIRCUIT_KAFKA_TLS`, `SYSTEMCIRCUIT_KAFKA_SASL_USERNAME`, `SYSTEMCIRCUIT_KAFKA_SASL_PASSWORD` | `kafka` | TLS (OS root store) and SASL/PLAIN for `kafka://` brokers. |
+| `SYSTEMCIRCUIT_NATS_TOKEN`, or `SYSTEMCIRCUIT_NATS_USER` + `SYSTEMCIRCUIT_NATS_PASSWORD`, `SYSTEMCIRCUIT_NATS_TLS` | `nats` | NATS credentials and required TLS. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION` | `cloud-aws`, `sqs` | Standard AWS credential chain (prefer EKS IRSA in Kubernetes). |
 | `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY` | `cloud-azure` | Standard Azure Blob credentials (prefer Azure Workload Identity). |
-| `GOOGLE_SERVICE_ACCOUNT`, `STORAGE_EMULATOR_HOST` | `cloud-gcp` | Standard GCS credentials or `fake-gcs-server` emulator host. |
+| `GOOGLE_SERVICE_ACCOUNT` (and the other `object_store` GCS env vars) | `cloud-gcp` | Standard GCS credentials (prefer GKE Workload Identity). `STORAGE_EMULATOR_HOST` is read only by the integration tests, not by `sc serve`. |
 | `SC_IT_MINIO`, `SC_IT_AZURITE`, `SC_IT_GCS`, `SC_IT_NATS`, `SC_IT_KAFKA`, `SC_IT_SQS`, `SC_IT_PUBSUB`, `SC_IT_EVENTHUBS` | Integration tests | Set to `1` to enable live emulator tests in `cloud_object_store_it` and `event_buses_it` (all default to off). |
 
 ---

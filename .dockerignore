@@ -1,0 +1,12 @@
+# Keep the build context small and free of local state/secrets.
+target/
+fuzz/target
+**/node_modules
+ui/dist
+**/bin
+**/obj
+runs/
+.git
+*.local.json
+.env*
+CLOUD-BUILD-PROMPT.md

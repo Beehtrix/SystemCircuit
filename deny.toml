@@ -1,14 +1,16 @@
 # SystemCircuit cargo-deny policy (ADR-0006)
 # Enforces permissive SPDX licenses, zero AI/LLM runtime crates, and advisory checks.
-version = 2
+# cargo-deny v2 config format: `version = 2` belongs inside [advisories] and [licenses].
 
 [graph]
 all-features = false
 
 [advisories]
+version = 2
 ignore = []
 
 [licenses]
+version = 2
 confidence-threshold = 0.8
 allow = [
     "Apache-2.0",
@@ -22,6 +24,9 @@ allow = [
     "MIT-0",
     "BSL-1.0",
     "CC0-1.0",
+    # webpki-roots (Mozilla CA bundle): pulled only by optional cloud/OIDC features
+    # via rustls-based HTTP clients.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

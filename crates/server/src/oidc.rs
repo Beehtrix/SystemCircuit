@@ -39,6 +39,16 @@ pub const DEFAULT_OIDC_JWKS_CACHE_TTL_SECS: u64 = 300;
 /// Default clock skew leeway in seconds for `exp` / `nbf` validation.
 pub const DEFAULT_OIDC_CLOCK_LEEWAY_SECS: u64 = 60;
 
+/// Default minimum interval in seconds between JWKS refetches triggered by an unknown `kid`.
+///
+/// Bounds how often unauthenticated callers can force the server to contact the identity
+/// provider by presenting tokens with random `kid` header values.
+pub const DEFAULT_OIDC_MIN_JWKS_REFETCH_SECS: u64 = 30;
+
+/// Maximum accepted size in bytes for OIDC discovery documents and JWKS responses.
+#[cfg(feature = "oidc")]
+const OIDC_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// HTTP client timeout in seconds for OIDC discovery and JWKS fetches.
 #[cfg(feature = "oidc")]
 const OIDC_HTTP_TIMEOUT_SECS: u64 = 10;
@@ -60,6 +70,46 @@ pub struct OidcConfig {
     pub jwks_cache_ttl_secs: u64,
     /// Clock leeway in seconds applied to `exp` and `nbf` validation (defaults to `60`).
     pub clock_leeway_secs: u64,
+    /// Minimum interval in seconds between JWKS refetches caused by an unknown `kid`
+    /// (defaults to `30`). Refetches caused by cache TTL expiry are not throttled.
+    #[serde(default = "default_min_jwks_refetch_secs")]
+    pub min_jwks_refetch_secs: u64,
+}
+
+fn default_min_jwks_refetch_secs() -> u64 {
+    DEFAULT_OIDC_MIN_JWKS_REFETCH_SECS
+}
+
+/// Returns `true` when `url` uses `http://` against a loopback host (`localhost`, `127.0.0.0/8`,
+/// or `[::1]`), the only case where plaintext OIDC endpoints are accepted.
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Validates that an OIDC issuer or `jwks_uri` URL is `https://`, or `http://` on a loopback host.
+fn validate_oidc_endpoint_url(label: &str, url: &str) -> Result<(), ContractError> {
+    if url.starts_with("https://") || is_loopback_http_url(url) {
+        return Ok(());
+    }
+    Err(ContractError::Validation(format!(
+        "{label} must use https:// (plain http:// is only accepted for loopback hosts): '{url}'"
+    )))
 }
 
 impl OidcConfig {
@@ -73,6 +123,7 @@ impl OidcConfig {
             scopes_claim: DEFAULT_OIDC_SCOPES_CLAIM.to_owned(),
             jwks_cache_ttl_secs: DEFAULT_OIDC_JWKS_CACHE_TTL_SECS,
             clock_leeway_secs: DEFAULT_OIDC_CLOCK_LEEWAY_SECS,
+            min_jwks_refetch_secs: DEFAULT_OIDC_MIN_JWKS_REFETCH_SECS,
         }
     }
 
@@ -89,11 +140,7 @@ impl OidcConfig {
                 "--oidc-issuer must not contain whitespace or NUL bytes".to_owned(),
             ));
         }
-        if !(issuer.starts_with("https://") || issuer.starts_with("http://")) {
-            return Err(ContractError::Validation(format!(
-                "--oidc-issuer must start with 'https://' or 'http://': '{issuer}'"
-            )));
-        }
+        validate_oidc_endpoint_url("--oidc-issuer", issuer)?;
 
         if self.audience.trim().is_empty() || self.audience.contains('\0') {
             return Err(ContractError::Validation(
@@ -183,6 +230,13 @@ impl OidcRuntime {
 }
 
 #[cfg(feature = "oidc")]
+enum CacheLookup {
+    Hit(Box<Jwk>),
+    UnknownKid(String),
+    Expired,
+}
+
+#[cfg(feature = "oidc")]
 #[derive(Debug, Clone)]
 struct CachedJwks {
     jwks_uri: String,
@@ -196,6 +250,34 @@ struct OidcDiscoveryDocument {
     jwks_uri: String,
 }
 
+/// Reads an HTTP response body, failing once it exceeds [`OIDC_MAX_RESPONSE_BYTES`].
+#[cfg(feature = "oidc")]
+async fn read_capped_body(
+    mut resp: reqwest::Response,
+    label: &str,
+) -> Result<Vec<u8>, ContractError> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > OIDC_MAX_RESPONSE_BYTES as u64)
+    {
+        return Err(ContractError::PermissionDenied(format!(
+            "{label} response exceeds {OIDC_MAX_RESPONSE_BYTES} bytes"
+        )));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        ContractError::PermissionDenied(format!("failed to read {label} response: {err}"))
+    })? {
+        if body.len() + chunk.len() > OIDC_MAX_RESPONSE_BYTES {
+            return Err(ContractError::PermissionDenied(format!(
+                "{label} response exceeds {OIDC_MAX_RESPONSE_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// OIDC / JWT [`TenantAuthProvider`] supporting OpenID Connect discovery, TTL-cached JWKS,
 /// automatic refresh on unknown `kid`, strict `RS256`/`ES256` algorithm allowlisting, and
 /// configurable tenant/scopes claim extraction.
@@ -206,6 +288,10 @@ pub struct OidcJwtAuth {
     client: reqwest::Client,
     runtime: OidcRuntime,
     cache: Mutex<Option<CachedJwks>>,
+    /// Serializes JWKS network fetches (single-flight) so concurrent requests share one fetch.
+    fetch_lock: Mutex<()>,
+    /// When the last unknown-`kid` refetch was attempted (successful or not).
+    last_unknown_kid_refetch: Mutex<Option<Instant>>,
 }
 
 #[cfg(feature = "oidc")]
@@ -216,6 +302,8 @@ impl OidcJwtAuth {
         let runtime = OidcRuntime::new()?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(OIDC_HTTP_TIMEOUT_SECS))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 ContractError::Validation(format!("failed to build OIDC HTTP client: {err}"))
@@ -226,6 +314,8 @@ impl OidcJwtAuth {
             client,
             runtime,
             cache: Mutex::new(None),
+            fetch_lock: Mutex::new(()),
+            last_unknown_kid_refetch: Mutex::new(None),
         })
     }
 
@@ -234,31 +324,59 @@ impl OidcJwtAuth {
         &self.config
     }
 
-    fn resolve_jwk(&self, kid: Option<&str>) -> Result<Jwk, ContractError> {
+    fn lookup_cached(&self, kid: Option<&str>) -> CacheLookup {
         let ttl = Duration::from_secs(self.config.jwks_cache_ttl_secs);
-
-        let cached_jwks_uri = {
-            let guard = self
-                .cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ref cached) = *guard {
-                if cached.fetched_at.elapsed() < ttl {
-                    if let Some(jwk) = find_jwk(&cached.jwks, kid) {
-                        return Ok(jwk.clone());
-                    }
-                    // Cache is fresh, but `kid` was not found — refresh from known `jwks_uri` once.
-                    Some(cached.jwks_uri.clone())
-                } else {
-                    // Cache expired — re-run discovery + JWKS fetch.
-                    None
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            Some(ref cached) if cached.fetched_at.elapsed() < ttl => {
+                match find_jwk(&cached.jwks, kid) {
+                    Some(jwk) => CacheLookup::Hit(Box::new(jwk.clone())),
+                    None => CacheLookup::UnknownKid(cached.jwks_uri.clone()),
                 }
-            } else {
-                None
+            }
+            _ => CacheLookup::Expired,
+        }
+    }
+
+    fn resolve_jwk(&self, kid: Option<&str>) -> Result<Jwk, ContractError> {
+        let unknown_kid = || {
+            ContractError::PermissionDenied("signing key (kid) not found in OIDC JWKS".to_owned())
+        };
+
+        if let CacheLookup::Hit(jwk) = self.lookup_cached(kid) {
+            return Ok(*jwk);
+        }
+
+        // Single-flight: only one thread contacts the identity provider at a time. Waiters
+        // re-check the cache after acquiring the lock, so a burst shares one fetch.
+        let _fetch_guard = self
+            .fetch_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        let existing_jwks_uri = match self.lookup_cached(kid) {
+            CacheLookup::Hit(jwk) => return Ok(*jwk),
+            CacheLookup::Expired => None,
+            CacheLookup::UnknownKid(jwks_uri) => {
+                // The cache is fresh but does not know this `kid`. Refetch at most once per
+                // `min_jwks_refetch_secs` so random `kid` values cannot force outbound calls.
+                let min_interval = Duration::from_secs(self.config.min_jwks_refetch_secs);
+                let mut last = self
+                    .last_unknown_kid_refetch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if last.is_some_and(|at| at.elapsed() < min_interval) {
+                    return Err(unknown_kid());
+                }
+                *last = Some(Instant::now());
+                Some(jwks_uri)
             }
         };
 
-        let (jwks_uri, jwks) = self.fetch_jwks(cached_jwks_uri)?;
+        let (jwks_uri, jwks) = self.fetch_jwks(existing_jwks_uri)?;
         let matched = find_jwk(&jwks, kid).cloned();
 
         {
@@ -273,9 +391,7 @@ impl OidcJwtAuth {
             });
         }
 
-        matched.ok_or_else(|| {
-            ContractError::PermissionDenied("signing key (kid) not found in OIDC JWKS".to_owned())
-        })
+        matched.ok_or_else(unknown_kid)
     }
 
     fn fetch_jwks(
@@ -304,7 +420,8 @@ impl OidcJwtAuth {
                         resp.status()
                     )));
                 }
-                let doc: OidcDiscoveryDocument = resp.json().await.map_err(|err| {
+                let body = read_capped_body(resp, "OIDC discovery").await?;
+                let doc: OidcDiscoveryDocument = serde_json::from_slice(&body).map_err(|err| {
                     ContractError::PermissionDenied(format!(
                         "failed to parse OIDC discovery document '{discovery_url}': {err}"
                     ))
@@ -314,6 +431,8 @@ impl OidcJwtAuth {
                         "OIDC discovery document contained empty jwks_uri".to_owned(),
                     ));
                 }
+                validate_oidc_endpoint_url("OIDC discovery jwks_uri", doc.jwks_uri.trim())
+                    .map_err(|err| ContractError::PermissionDenied(err.to_string()))?;
                 doc.jwks_uri
             };
 
@@ -328,7 +447,8 @@ impl OidcJwtAuth {
                     resp.status()
                 )));
             }
-            let jwks: JwkSet = resp.json().await.map_err(|err| {
+            let body = read_capped_body(resp, "OIDC JWKS").await?;
+            let jwks: JwkSet = serde_json::from_slice(&body).map_err(|err| {
                 ContractError::PermissionDenied(format!(
                     "failed to parse OIDC JWKS from '{jwks_uri}': {err}"
                 ))

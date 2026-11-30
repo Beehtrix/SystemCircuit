@@ -306,6 +306,7 @@ async fn worker_memory_and_eventgrid_push_only_behavior() {
     // memory:// worker returns cleanly with 0 processed messages.
     let summary = run_worker(WorkerConfig {
         broker_uri: "memory://".to_owned(),
+        events_uri: "memory://".to_owned(),
         store_uri: store_str.clone(),
         tenant_id: "local".to_owned(),
         format: "auto".to_owned(),
@@ -322,6 +323,7 @@ async fn worker_memory_and_eventgrid_push_only_behavior() {
     // eventgrid:// worker must fail with clear push-only guidance.
     let err = run_worker(WorkerConfig {
         broker_uri: "eventgrid://my-topic.eastus-1.eventgrid.azure.net/api/events".to_owned(),
+        events_uri: "memory://".to_owned(),
         store_uri: store_str,
         tenant_id: "local".to_owned(),
         format: "auto".to_owned(),
@@ -471,4 +473,66 @@ async fn eventgrid_publisher_posts_cloudevent_with_sas_key_to_mock_http_server()
     assert_eq!(guard.body.as_ref(), Some(&event));
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn worker_refuses_events_destination_equal_to_ingest_source() {
+    let tmp = TempTestDir::new("worker-same-dest");
+    let store_str = tmp.path().to_str().expect("utf-8 temp path").to_owned();
+    let cases = [
+        (
+            "kafka://127.0.0.1:9092/traces",
+            "kafka://127.0.0.1:9092/traces?group_id=other",
+        ),
+        (
+            "nats://127.0.0.1:4222/sc.traces",
+            "nats://127.0.0.1:4222/sc.traces",
+        ),
+        (
+            "sqs://us-east-1/000000000000/ingest",
+            "sqs://us-east-1/000000000000/ingest",
+        ),
+    ];
+    for (from, events) in cases {
+        let err = run_worker(WorkerConfig {
+            broker_uri: from.to_owned(),
+            events_uri: events.to_owned(),
+            store_uri: store_str.clone(),
+            tenant_id: "local".to_owned(),
+            format: "auto".to_owned(),
+            max_messages: Some(1),
+        })
+        .await
+        .expect_err("same ingest/events destination must be refused");
+        assert!(
+            err.to_string().contains("same topic/queue/subject"),
+            "unexpected error for {from}: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn http_cloudevents_endpoint_rejects_lifecycle_events() {
+    let tmp = TempTestDir::new("ce-lifecycle-reject");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let app = build_router(store);
+    let event = systemcircuit_server::build_lifecycle_event(
+        "evt-loop-1",
+        EVENT_TYPE_RUN_IMPORTED,
+        "local",
+        Some("run-x"),
+        None,
+        serde_json::json!({ "run_id": "run-x" }),
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/events/cloudevents")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&event).unwrap()))
+        .expect("build request");
+    let resp = app.oneshot(req).await.expect("route request");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("LIFECYCLE_EVENT_NOT_INGESTIBLE"), "{text}");
 }

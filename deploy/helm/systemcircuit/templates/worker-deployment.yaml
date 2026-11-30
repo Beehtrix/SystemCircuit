@@ -12,11 +12,10 @@ spec:
       {{- include "systemcircuit.workerSelectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- with .Values.podAnnotations }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
+      {{- end }}
       labels:
         {{- include "systemcircuit.workerLabels" . | nindent 8 }}
     spec:
@@ -36,7 +35,9 @@ spec:
           args:
             - "worker"
             - "--from"
-            - {{ include "systemcircuit.eventBrokerUri" . | quote }}
+            - {{ include "systemcircuit.ingestUri" . | quote }}
+            - "--events"
+            - {{ include "systemcircuit.eventsUri" . | quote }}
             - "--store"
             - {{ include "systemcircuit.storeUri" . | quote }}
             - "--tenant"
@@ -53,20 +54,7 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-            {{- if eq .Values.storage.provider "local" }}
-            - name: data
-              mountPath: {{ .Values.server.storePath | default "/data/runs" | quote }}
-            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
-        {{- if eq .Values.storage.provider "local" }}
-        - name: data
-          {{- if .Values.storage.local.persistence.enabled }}
-          persistentVolumeClaim:
-            claimName: {{ include "systemcircuit.fullname" . }}-data
-          {{- else }}
-          emptyDir: {}
-          {{- end }}
-        {{- end }}
 {{- end }}

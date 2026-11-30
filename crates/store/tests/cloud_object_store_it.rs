@@ -181,8 +181,18 @@ fn it_gcs_round_trip() {
         let bucket =
             std::env::var("SC_IT_GCS_BUCKET").unwrap_or_else(|_| "systemcircuit-test".to_owned());
 
+        // object_store 0.11 takes a custom GCS endpoint only via service-account credentials
+        // (`gcs_base_url`); `disable_oauth` skips token exchange against the emulator.
+        let emulator_credentials = serde_json::json!({
+            "private_key": "",
+            "private_key_id": "",
+            "client_email": "",
+            "gcs_base_url": endpoint.trim_end_matches('/'),
+            "disable_oauth": true
+        })
+        .to_string();
         let raw = GoogleCloudStorageBuilder::new()
-            .with_url(&endpoint)
+            .with_service_account_key(emulator_credentials)
             .with_bucket_name(&bucket)
             .with_client_options(
                 object_store::ClientOptions::new().with_allow_http(endpoint.starts_with("http://")),

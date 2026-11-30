@@ -185,7 +185,7 @@ jobs:
 
 ## Playbook 5: Running SystemCircuit in a Multi-Tenant Cloud SaaS (100,000 RPS Untested Design Target)
 
-> **Verification note**: Bearer/OIDC auth, per-tenant rate limiting, tenant-partitioned storage, Event Grid push, and persistent jobs are verified locally by automated tests. Cloud object-storage (`s3://`, `azblob://`, `gcs://`) and event-bus (`nats://`, `kafka://`, `eventhubs://`, `sqs://`, `pubsub://`) backends are implemented behind opt-in Cargo features with unit tests locally and emulator integration tests wired in CI (`SC_IT_*`). The **100,000 RPS** OTel Collector gateway config is an **untested design target** and has not been load-tested.
+> **Verification note**: Bearer/OIDC auth, per-tenant rate limiting, tenant-partitioned storage, Event Grid push, and persistent jobs are verified locally by automated tests. Cloud object-storage (`s3://`, `azblob://`, `gcs://`) and event-bus (`nats://`, `kafka://`, `sqs://`, `pubsub://`) backends are verified against local emulators (`SC_IT_*` integration tests) but not yet against the real cloud services; Event Hubs TLS/SASL against real Azure is untested. The **100,000 RPS** OTel Collector gateway config is an **untested design target** and has not been load-tested.
 
 **Problem**: You operate a multi-tenant Kubernetes fleet emitting high-volume OTLP traces across AWS, Azure, or GCP. You need causal critical-path attribution for every slow or failing trace without paying to store 100% of healthy traffic.
 

@@ -17,10 +17,11 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use systemcircuit_contracts::ContractError;
 use systemcircuit_server::{
-    build_router_with_options, constant_time_eq, validate_server_config, ApiErrorBody, AuthMode,
-    EvidenceResponse, GraphDetailResponse, HashedBearerApiKeyAuth, HealthResponse,
-    ImportAcceptedResponse, ImportJob, ImportJobStatus, ListRunsResponse, RateLimitConfig,
-    ServerConfig, TenantAuthProvider, TenantContext, TokenBucketRateLimiter,
+    build_router_with_options, build_router_with_router_options, constant_time_eq,
+    validate_server_config, ApiErrorBody, AuthMode, EvidenceResponse, GraphDetailResponse,
+    HashedBearerApiKeyAuth, HealthResponse, ImportAcceptedResponse, ImportJob, ImportJobStatus,
+    InMemoryEventPublisher, ListRunsResponse, RateLimitConfig, RouterOptions, ServerConfig,
+    ServerRunStore, TenantAuthProvider, TenantContext, TokenBucketRateLimiter,
     HEADER_IDEMPOTENCY_KEY, HEADER_RUN_ID,
 };
 use systemcircuit_store::{LocalRunStore, RunManifest};
@@ -640,4 +641,226 @@ async fn rate_limiter_returns_429_with_retry_after_and_isolates_tenants() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+fn scoped_auth() -> (
+    Arc<HashedBearerApiKeyAuth>,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
+    let reader = "sc-reader-token-0001";
+    let writer = "sc-writer-token-0002";
+    let local_alias = "sc-local-alias-token-0003";
+    let mut auth = HashedBearerApiKeyAuth::new();
+    auth.insert_hash(
+        &HashedBearerApiKeyAuth::hash_api_key(reader),
+        TenantContext {
+            tenant_id: "tenant-alpha".to_owned(),
+            subject: "reader".to_owned(),
+            scopes: vec!["runs:read".to_owned()],
+        },
+    )
+    .expect("insert reader");
+    auth.insert_hash(
+        &HashedBearerApiKeyAuth::hash_api_key(writer),
+        TenantContext {
+            tenant_id: "tenant-alpha".to_owned(),
+            subject: "writer".to_owned(),
+            scopes: vec!["runs:*".to_owned()],
+        },
+    )
+    .expect("insert writer");
+    auth.insert_hash(
+        &HashedBearerApiKeyAuth::hash_api_key(local_alias),
+        TenantContext {
+            tenant_id: "local".to_owned(),
+            subject: "aliaser".to_owned(),
+            scopes: vec![],
+        },
+    )
+    .expect("insert local alias");
+    (Arc::new(auth), reader, writer, local_alias)
+}
+
+async fn send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    idempotency_key: Option<&str>,
+    body: Vec<u8>,
+) -> axum::response::Response {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = token {
+        builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    if let Some(key) = idempotency_key {
+        builder = builder.header(HEADER_IDEMPOTENCY_KEY, key);
+    }
+    if !body.is_empty() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    app.clone()
+        .oneshot(builder.body(Body::from(body)).expect("build request"))
+        .await
+        .expect("route request")
+}
+
+#[tokio::test]
+async fn reserved_local_tenant_and_generic_unauthorized_body() {
+    let tmp = TempTestDir::new("reserved-local");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let (auth, _, _, local_alias) = scoped_auth();
+    let app = build_router_with_options(store, auth, None);
+
+    // An authenticated principal must never alias the unauthenticated store-root tenant.
+    let resp = send(&app, "GET", "/v1/runs", Some(local_alias), None, Vec::new()).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Failure details stay server-side: the body is the same generic message for every cause.
+    let resp = send(
+        &app,
+        "GET",
+        "/v1/runs",
+        Some("not-a-real-token"),
+        None,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let body: ApiErrorBody = read_json(resp).await;
+    assert_eq!(body.code, "UNAUTHORIZED");
+    assert_eq!(body.error, "missing or invalid credentials");
+}
+
+#[tokio::test]
+async fn require_scopes_enforces_read_and_write() {
+    let tmp = TempTestDir::new("scopes");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let (auth, reader, writer, _) = scoped_auth();
+
+    let enforcing = build_router_with_router_options(
+        ServerRunStore::Local(store.clone()),
+        auth.clone(),
+        None,
+        Arc::new(InMemoryEventPublisher::new()),
+        RouterOptions {
+            require_scopes: true,
+        },
+    );
+    let payload = sample_otlp_json_payload("abcdef0123456789abcdef0123456789");
+
+    assert_eq!(
+        send(
+            &enforcing,
+            "GET",
+            "/v1/runs",
+            Some(reader),
+            None,
+            Vec::new()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let resp = send(
+        &enforcing,
+        "POST",
+        "/v1/imports",
+        Some(reader),
+        None,
+        payload.clone(),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "read-only key must not write"
+    );
+    let body: ApiErrorBody = read_json(resp).await;
+    assert_eq!(body.code, "INSUFFICIENT_SCOPE");
+    assert_eq!(
+        send(
+            &enforcing,
+            "POST",
+            "/v1/imports",
+            Some(writer),
+            None,
+            payload.clone()
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED,
+        "runs:* grants write"
+    );
+
+    // Default (no enforcement): any authenticated principal can write to its own tenant.
+    let permissive = build_router_with_options(store, auth, None);
+    assert_eq!(
+        send(
+            &permissive,
+            "POST",
+            "/v1/imports",
+            Some(reader),
+            None,
+            payload
+        )
+        .await
+        .status(),
+        StatusCode::ACCEPTED
+    );
+}
+
+#[tokio::test]
+async fn concurrent_requests_with_same_idempotency_key_create_one_job() {
+    let tmp = TempTestDir::new("idempotency-race");
+    let store = LocalRunStore::create_or_open(tmp.path()).expect("open store");
+    let (auth, token_a, _) = build_two_tenant_auth();
+    let app = build_router_with_options(store, auth, None);
+    let payload = sample_otlp_json_payload("0123456789abcdef0123456789abcdef");
+
+    let mut handles = Vec::new();
+    for _ in 0..24 {
+        let app = app.clone();
+        let payload = payload.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = send(
+                &app,
+                "POST",
+                "/v1/imports",
+                Some(token_a),
+                Some("race-key-1"),
+                payload,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::ACCEPTED);
+            let accepted: ImportAcceptedResponse = read_json(resp).await;
+            accepted.job_id
+        }));
+    }
+    let mut job_ids = Vec::new();
+    for handle in handles {
+        job_ids.push(handle.await.expect("join request task"));
+    }
+    job_ids.sort();
+    job_ids.dedup();
+    assert_eq!(
+        job_ids.len(),
+        1,
+        "one Idempotency-Key must map to exactly one job"
+    );
+
+    // Over-long idempotency keys are rejected rather than stored.
+    let long_key = "k".repeat(257);
+    let resp = send(
+        &app,
+        "POST",
+        "/v1/imports",
+        Some(token_a),
+        Some(&long_key),
+        sample_otlp_json_payload("11111111111111111111111111111111"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

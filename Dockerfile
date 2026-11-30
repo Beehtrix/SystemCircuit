@@ -11,14 +11,25 @@
 # - In Kubernetes / container orchestrators behind an authenticated ingress or
 #   service mesh, override CMD args with a real auth provider (`bearer` or `oidc`), e.g.:
 #     ["serve", "--bind", "0.0.0.0:8090", "--allow-non-loopback", "--auth", "bearer", "--api-keys-file", "/etc/systemcircuit/api-keys/keys.json", "--store", "/data/runs"]
-# - Override `CARGO_FEATURES` at build time (default excludes native `kafka` / librdkafka).
+#
+# Default CARGO_FEATURES compile in every storage, auth, and event-bus backend the
+# Helm chart can configure (S3/Azure Blob/GCS, OIDC, NATS, Kafka via pure-Rust
+# rskafka, Event Hubs, Event Grid, SQS, Pub/Sub). Pass --build-arg
+# CARGO_FEATURES="" for a minimal offline build.
 
 # -----------------------------------------------------------------------------
 # Stage 1: Rust release builder
 # -----------------------------------------------------------------------------
-FROM rust:1.89-bookworm AS rust-builder
+# 1.94+: the locked aws-sdk-sqs / aws-smithy-* crates (feature `sqs`) require rustc 1.94.1.
+FROM rust:1.94-bookworm AS rust-builder
 
-ARG CARGO_FEATURES="cloud-storage,oidc,nats"
+ARG CARGO_FEATURES="cloud-storage,oidc,event-buses"
+
+# `sqs` (aws-sdk) pulls aws-lc-rs/aws-lc-sys, which compiles C via the cc crate and
+# can fall back to CMake. gcc/make/perl ship with rust:bookworm; add cmake + clang.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
@@ -62,11 +73,10 @@ RUN apt-get update \
     && chown -R 10001:10001 /data /usr/share/systemcircuit
 
 COPY --from=rust-builder --chown=10001:10001 /build/target/release/sc /usr/local/bin/sc
+# Static UI bundle for ingress/side-car hosting (`sc serve` does not serve it).
 COPY --from=ui-builder --chown=10001:10001 /ui/dist /usr/share/systemcircuit/ui
 
-ENV SYSTEMCIRCUIT_STORE_DIR=/data/runs \
-    SYSTEMCIRCUIT_UI_DIR=/usr/share/systemcircuit/ui \
-    RUST_LOG=info
+ENV RUST_LOG=info
 
 WORKDIR /data
 USER 10001:10001

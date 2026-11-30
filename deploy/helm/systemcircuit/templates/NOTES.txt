@@ -3,17 +3,38 @@ SystemCircuit has been deployed.
   Release:    {{ .Release.Name }}
   Namespace:  {{ .Release.Namespace }}
   Store URI:  {{ include "systemcircuit.storeUri" . }}
-  Events URI: {{ include "systemcircuit.eventBrokerUri" . }}
+  Events URI: {{ include "systemcircuit.eventsUri" . }}  (lifecycle CloudEvents: sc serve/worker --events)
   Auth Mode:  {{ .Values.auth.provider }}
 {{- if eq (include "systemcircuit.workerEnabled" .) "true" }}
   Worker:     enabled (Deployment {{ include "systemcircuit.fullname" . }}-worker, replicas={{ .Values.worker.replicaCount }})
+  Ingest URI: {{ include "systemcircuit.ingestUri" . }}  (sc worker --from)
 {{- else }}
   Worker:     disabled
 {{- end }}
 
+{{- if eq .Values.auth.provider "bearer" }}
+
+Bearer API keys are read from Secret {{ include "systemcircuit.apiKeysSecretName" . | quote }} (key {{ .Values.auth.bearer.secretKey | default "keys.json" | quote }}).
+{{- if .Values.auth.bearer.keysJson }}
+That Secret is managed by this chart from auth.bearer.keysJson.
+{{- else }}
+That Secret is NOT created by this chart; it must exist before pods can start.
+{{- end }}
+The file stores SHA-256 hex digests of API keys, never the keys themselves:
+  {"keys":[{"sha256":"<64-hex>","tenant_id":"acme","subject":"ci-bot","scopes":["runs:read"]}]}
+Generate a key and its digest:
+  KEY=$(openssl rand -hex 32); printf %s "$KEY" | sha256sum
+Create or rotate the Secret:
+  kubectl -n {{ .Release.Namespace }} create secret generic {{ include "systemcircuit.apiKeysSecretName" . }}     --from-file={{ .Values.auth.bearer.secretKey | default "keys.json" }}=./keys.json --dry-run=client -o yaml | kubectl apply -f -
+Then call the API with: Authorization: Bearer $KEY
+{{- else }}
+
+OIDC: tokens must be issued by {{ .Values.auth.oidc.issuerUrl }} for audience {{ .Values.auth.oidc.audience | quote }}.
+{{- end }}
+
 Verify health via port-forward:
-  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "systemcircuit.fullname" . }} 8090:{{ .Values.service.port }}
-  curl -sf http://127.0.0.1:8090/v1/health
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "systemcircuit.fullname" . }} {{ int .Values.server.port }}:{{ .Values.service.port }}
+  curl -sf http://127.0.0.1:{{ int .Values.server.port }}/v1/health
 {{- if .Values.ingress.enabled }}
 
 Ingress endpoints:

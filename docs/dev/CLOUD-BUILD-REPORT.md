@@ -6,6 +6,56 @@
 
 ---
 
+
+> **Review update.** A code review after the original build found defects that are now fixed on this branch.
+> Sections 1–5 below are the original report, kept for history; where they conflict with this section, this
+> section is correct.
+
+## 0. Review Fixes & Verified Status
+
+### Defects found in review, now fixed
+
+| Area | Defect | Fix | Proving test |
+|---|---|---|---|
+| Worker | Consumed its own lifecycle events from the same topic, looping forever | Separate `--events` destination (refused if equal to `--from`); lifecycle CloudEvent types are skipped; `POST /v1/events/cloudevents` rejects them | `worker_refuses_events_destination_equal_to_ingest_source`, `http_cloudevents_endpoint_rejects_lifecycle_events`, `lifecycle_events_are_skipped_not_ingested`, emulator scenarios |
+| Worker | Tenant taken from the message (`systemcircuittenantid`) | Messages naming another tenant are rejected | `message_cannot_choose_another_tenant` |
+| Worker | SQS / Pub/Sub acknowledged messages even when the import failed | Ack only after the run is stored or the payload is permanently invalid; storage errors are left for redelivery; partial runs are cleaned up | `worker_ingest_classifies_imported_duplicate_and_permanent`, emulator scenarios |
+| Kafka / Event Hubs | Offset always 0, partition 0 only | Reads every partition; offsets persisted in the run store per group; out-of-range offsets reset to earliest; per-partition retry backoff | `it_kafka_worker_scenario` (no re-read after restart) |
+| NATS | Core NATS (no durability) labelled JetStream | JetStream streams + durable pull consumer with explicit ack / nak | `it_nats_jetstream_worker_scenario` |
+| Event Hubs | No TLS or SASL, so real Azure was unreachable | TLS (OS roots, rustls 0.21 for rskafka) + SASL/PLAIN `$ConnectionString`; generic `kafka://` gets optional TLS/SASL | Code path via Redpanda only; **real Azure untested** |
+| Pub/Sub | Only a static token that expires after ~1 hour | Metadata-server tokens (GCE / GKE Workload Identity) with refresh; static token still supported | Emulator scenario (no auth); **metadata path untested** |
+| Server | Broker publishing blocked HTTP responses with no timeout | Bounded non-blocking `QueuedEventPublisher` for the server; every broker operation capped at 15s; HTTP clients have timeouts and no redirects; broker clients are reused | Unit / compile; emulator scenarios |
+| OIDC | Random `kid` values forced unbounded JWKS fetches (DoS); `http://` issuers accepted | Single-flight fetch, unknown-`kid` refetch at most once per 30s; https required (http only for loopback); 1 MiB response cap; no redirects | `oidc_jwt_auth_covers_all_validation_and_rotation_cases` (random-kid burst, forged signature, future `nbf`, missing `exp`), `oidc_issuer_must_be_https_except_for_loopback` |
+| Server | Idempotency race; unbounded job / key maps; job IDs reused after restart; 401 bodies leaked internals; `local` tenant aliasable; scopes never enforced | Atomic insert-or-get; 10,000-job cap, 256-byte keys; time-seeded job IDs; generic 401; `local` reserved; opt-in `--require-scopes` | `concurrent_requests_with_same_idempotency_key_create_one_job`, `reserved_local_tenant_and_generic_unauthorized_body`, `require_scopes_enforces_read_and_write` |
+| Store | Every cloud read error reported as "not found"; delete order could orphan artifacts | `object_store::Error::NotFound` distinguished (`try_get_object`, `manifest_exists`); artifacts deleted before the manifest | Emulator round trips |
+| Kafka | Did not compile with `--features kafka` alone (`chrono::Utc::now` needs `clock`) | Timestamp built from `SystemTime` | `cargo check` per feature |
+| Helm | Default install couldn't run (RWO volume + 3 replicas, nonexistent image, missing Secret); worker fed by its own events | Separate ingest values, guards (local storage + scaling / worker, auth none, http OIDC issuer, Kafka worker replicas > 1), GHCR image + publish job, bearer Secret from `existingSecret` or `keysJson` | `helm lint` / `helm template` matrix |
+| CI | Emulator jobs could never pass (MinIO and Pub/Sub couldn't start, no provisioning, upstream fake-gcs incompatible, NATS without JetStream); only ran on `main` | `docker run` + health waits + provisioning; LocalStack S3 for S3; `tustvold/fake-gcs-server`; `nats -js`; runs on `feat/**` and manual dispatch | Emulator steps reproduced locally |
+| Supply chain | `deny.toml` invalid (`version = 2` at top level) | Moved into `[advisories]` / `[licenses]`; `CDLA-Permissive-2.0` allowed (webpki-roots) | `cargo deny check` (0.22.2) passes |
+
+### Verified against local emulators (this machine)
+
+- **Storage** (`cloud_object_store_it`): S3 via LocalStack S3, Azure Blob via Azurite, GCS via `tustvold/fake-gcs-server`. All pass. MinIO images can no longer be pulled, so S3 now runs against LocalStack.
+- **Event buses** (`event_buses_it`): NATS JetStream, Kafka (Redpanda), SQS (LocalStack) and the Pub/Sub emulator pass the full scenario: import, lifecycle-event skip, duplicate redelivery, no re-read of acknowledged messages, and delivery to the separate events destination. The Event Hubs code path passes against Redpanda over plaintext.
+
+### Corrections to the original report
+
+- **Licenses (Section 2):** not every license was already allowed. `webpki-roots` is `CDLA-Permissive-2.0`, which is now explicitly allowed in `deny.toml`. The original `deny.toml` failed to parse, so the gate never actually ran.
+- **Native code:** the `sqs` feature pulls `aws-lc-sys`, which compiles C code (needs a C compiler; the Docker builder installs cmake and clang).
+- **MSRV:** the locked `aws-sdk-sqs` / `aws-smithy-*` crates need rustc 1.94+. `rust-version = "1.89"` holds for the default build only.
+- **"tested-against-emulator" in Section 1** often meant in-process tests (an Axum router or in-memory `object_store`). The emulator results above replace those labels.
+- **CI:** the integration and Helm jobs had never run; `ci.yml` triggered only on `main`.
+
+### Still not verified
+
+- Real AWS, Azure and GCP services (only emulators).
+- Azure Event Hubs TLS + SASL against a real namespace.
+- Pub/Sub metadata-server tokens (GKE Workload Identity) and Event Grid Entra ID tokens.
+- A Helm install on a real cluster (`kind` or otherwise).
+- The 100k RPS gateway config (untested design target).
+
+---
+
 ## 1. Feature Status Matrix
 
 Status legend per `CLOUD-BUILD-PROMPT.md`:
@@ -46,7 +96,7 @@ Status legend per `CLOUD-BUILD-PROMPT.md`:
 
 ## 2. New Cargo Dependencies & License Audit
 
-All licenses below were verified directly via `cargo metadata --all-features --format-version 1`. Every license is already permitted by `deny.toml` (`Apache-2.0`, `MIT`, `ISC`). **No OpenSSL or copyleft crates were added.**
+All licenses below were verified directly via `cargo metadata --all-features --format-version 1`. *(Corrected in Section 0: `webpki-roots` is `CDLA-Permissive-2.0`, and `sqs` pulls the C-compiling `aws-lc-sys`.)* No OpenSSL or copyleft crates were added.
 
 | Crate | Resolved Version | Verified SPDX License | Scope / Cargo Feature(s) | Crate(s) |
 |---|---|---|---|---|
@@ -115,73 +165,61 @@ systemcircuit-cli v0.1.0-alpha.0
 
 ## 5. Local Emulator Integration Test Commands
 
-All emulator integration tests are gated by `SC_IT_*` environment variables and no-op cleanly when unset. Copy-paste the commands below (Linux/macOS bash; on Windows PowerShell, replace `export K=V` with `$env:K="V"`).
+These are the commands used to verify the backends in Section 0 (bash; on PowerShell use `$env:K="V"`).
 
-### MinIO (AWS S3 / S3-Compatible)
 ```bash
-docker run -d --name sc-minio -p 9000:9000 -p 9001:9001 \
-  -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-  minio/minio server /data --console-address ":9001"
-# Create bucket `systemcircuit-test` (via mc or MinIO console at http://127.0.0.1:9001)
-SC_IT_MINIO=1 SC_IT_MINIO_ENDPOINT=http://127.0.0.1:9000 SC_IT_MINIO_BUCKET=systemcircuit-test \
-  AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
-  cargo test -p systemcircuit-store --features cloud-aws --test cloud_object_store_it it_minio_round_trip -- --nocapture
-```
+# Emulators
+docker run -d --name sc-nats      -p 4222:4222 nats:2-alpine -js
+docker run -d --name sc-redpanda  -p 9092:9092 redpandadata/redpanda:latest redpanda start \
+  --overprovisioned --smp 1 --memory 1G --check=false \
+  --kafka-addr PLAINTEXT://0.0.0.0:9092 --advertise-kafka-addr PLAINTEXT://127.0.0.1:9092
+docker run -d --name sc-localstack -p 4566:4566 -e SERVICES=sqs,s3 localstack/localstack:4
+docker run -d --name sc-pubsub    -p 8085:8085 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
+  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085 --project=sc-it-project
+docker run -d --name sc-azurite   -p 10000:10000 mcr.microsoft.com/azure-storage/azurite \
+  azurite-blob --blobHost 0.0.0.0 --loose
+# object_store's GCS client needs this fork (upstream rejects its XML-API uploads)
+docker run -d --name sc-gcs       -p 4443:4443 tustvold/fake-gcs-server \
+  -scheme http -backend memory -public-host 127.0.0.1:4443
 
-### Azurite (Azure Blob Storage)
-```bash
-docker run -d --name sc-azurite -p 10000:10000 mcr.microsoft.com/azure-storage/azurite
-# Create container `systemcircuit-test` on devstoreaccount1
-SC_IT_AZURITE=1 SC_IT_AZURITE_ENDPOINT=http://127.0.0.1:10000/devstoreaccount1 SC_IT_AZURITE_CONTAINER=systemcircuit-test \
-  cargo test -p systemcircuit-store --features cloud-azure --test cloud_object_store_it it_azurite_round_trip -- --nocapture
-```
+# Provisioning
+docker exec sc-redpanda rpk topic create sc-it-traces sc-it-events -p 3
+curl -s "http://127.0.0.1:4566/?Action=CreateQueue&QueueName=sc-it-traces"
+curl -s "http://127.0.0.1:4566/?Action=CreateQueue&QueueName=sc-it-events"
+curl -s -X PUT http://127.0.0.1:4566/systemcircuit-test                      # S3 bucket
+PS=http://127.0.0.1:8085/v1/projects/sc-it-project
+for pair in sc-it-traces:sc-it-sub sc-it-events:sc-it-events-sub; do
+  t=${pair%%:*}; sub=${pair##*:}
+  curl -s -X PUT "$PS/topics/$t"
+  curl -s -X PUT "$PS/subscriptions/$sub" -H 'content-type: application/json' \
+    -d "{\"topic\":\"projects/sc-it-project/topics/$t\"}"
+done
+curl -s -X POST http://127.0.0.1:4443/storage/v1/b -H 'content-type: application/json' \
+  -d '{"name":"systemcircuit-test"}'
+# Azurite container: `az storage container create --name systemcircuit-test` with the
+# well-known devstoreaccount1 connection string (see .github/workflows/ci.yml).
 
-### fake-gcs-server (Google Cloud Storage)
-```bash
-docker run -d --name sc-gcs -p 4443:4443 fsouza/fake-gcs-server -scheme http -port 4443
-curl -sf -X POST http://127.0.0.1:4443/storage/v1/b -H "Content-Type: application/json" -d '{"name":"systemcircuit-test"}'
-SC_IT_GCS=1 STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 SC_IT_GCS_BUCKET=systemcircuit-test \
-  cargo test -p systemcircuit-store --features cloud-gcp --test cloud_object_store_it it_gcs_round_trip -- --nocapture
-```
-
-### NATS
-```bash
-docker run -d --name sc-nats -p 4222:4222 nats:2-alpine
+# Event buses
 SC_IT_NATS=1 SC_IT_NATS_URL=127.0.0.1:4222 \
-  cargo test -p systemcircuit-server --features nats --test event_buses_it it_nats_publish_and_worker_consume -- --nocapture
-```
-
-### Redpanda (Kafka API)
-```bash
-docker run -d --name sc-redpanda -p 9092:9092 \
-  redpandadata/redpanda redpanda start --overprovisioned --smp 1 --memory 1G --kafka-addr 0.0.0.0:9092 --advertise-kafka-addr 127.0.0.1:9092
 SC_IT_KAFKA=1 SC_IT_KAFKA_BROKER=127.0.0.1:9092 \
-  cargo test -p systemcircuit-server --features kafka --test event_buses_it it_kafka_publish_and_worker_consume -- --nocapture
-```
-
-### LocalStack (AWS SQS)
-```bash
-docker run -d --name sc-localstack -p 4566:4566 -e SERVICES=sqs -e AWS_DEFAULT_REGION=us-east-1 localstack/localstack
-curl -sf "http://127.0.0.1:4566/?Action=CreateQueue&QueueName=sc-it-traces"
-SC_IT_SQS=1 AWS_ENDPOINT_URL=http://127.0.0.1:4566 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+SC_IT_SQS=1 AWS_ENDPOINT_URL=http://127.0.0.1:4566 AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+  AWS_DEFAULT_REGION=us-east-1 \
   SC_IT_SQS_URI=sqs://us-east-1/000000000000/sc-it-traces \
-  cargo test -p systemcircuit-server --features sqs --test event_buses_it it_sqs_publish_and_worker_consume -- --nocapture
-```
+  SC_IT_SQS_EVENTS_URI=sqs://us-east-1/000000000000/sc-it-events \
+SC_IT_PUBSUB=1 PUBSUB_EMULATOR_HOST=127.0.0.1:8085 \
+  cargo test -p systemcircuit-server --features nats,kafka,sqs,pubsub --test event_buses_it -- --test-threads=1
 
-### GCP Pub/Sub Emulator
-```bash
-docker run -d --name sc-pubsub -p 8085:8085 gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
-  gcloud beta emulators pubsub start --host-port=0.0.0.0:8085
-curl -sf -X PUT http://127.0.0.1:8085/v1/projects/sc-it-project/topics/sc-it-traces
-curl -sf -X PUT http://127.0.0.1:8085/v1/projects/sc-it-project/subscriptions/sc-it-sub \
-  -H "Content-Type: application/json" -d '{"topic":"projects/sc-it-project/topics/sc-it-traces"}'
-SC_IT_PUBSUB=1 PUBSUB_EMULATOR_HOST=127.0.0.1:8085 SC_IT_PUBSUB_URI=pubsub://sc-it-project/sc-it-traces/sc-it-sub \
-  cargo test -p systemcircuit-server --features pubsub --test event_buses_it it_pubsub_publish_and_worker_consume -- --nocapture
-```
+# Event Hubs code path (plaintext against Redpanda)
+SC_IT_EVENTHUBS=1 SYSTEMCIRCUIT_EVENTHUBS_BROKER=127.0.0.1:9092 \
+  SC_IT_EVENTHUBS_URI=eventhubs://sc-it-ns/sc-it-traces \
+  SC_IT_EVENTHUBS_EVENTS_URI=eventhubs://sc-it-ns/sc-it-events \
+  cargo test -p systemcircuit-server --features eventhubs --test event_buses_it it_eventhubs
 
-### Azure Event Hubs Emulator (Kafka-compatible endpoint)
-```bash
-# Start Azure Event Hubs emulator (requires Azurite + ACCEPT_EULA=Y) exposing Kafka port on 127.0.0.1:9092
-SC_IT_EVENTHUBS=1 SYSTEMCIRCUIT_EVENTHUBS_BROKER=127.0.0.1:9092 SC_IT_EVENTHUBS_URI=eventhubs://sc-it-ns/sc-it-hub \
-  cargo test -p systemcircuit-server --features eventhubs --test event_buses_it it_eventhubs_publish_and_worker_consume -- --nocapture
+# Storage
+SC_IT_MINIO=1 SC_IT_MINIO_ENDPOINT=http://127.0.0.1:4566 SC_IT_MINIO_BUCKET=systemcircuit-test \
+  AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+SC_IT_AZURITE=1 SC_IT_AZURITE_ENDPOINT=http://127.0.0.1:10000/devstoreaccount1 \
+  SC_IT_AZURITE_CONTAINER=systemcircuit-test \
+SC_IT_GCS=1 STORAGE_EMULATOR_HOST=http://127.0.0.1:4443 SC_IT_GCS_BUCKET=systemcircuit-test \
+  cargo test -p systemcircuit-store --features cloud-storage --test cloud_object_store_it -- --test-threads=1
 ```

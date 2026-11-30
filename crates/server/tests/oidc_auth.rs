@@ -362,7 +362,78 @@ async fn oidc_jwt_auth_covers_all_validation_and_rotation_cases() {
         StatusCode::UNAUTHORIZED,
         "genuinely unknown kid must return 401"
     );
-    assert_eq!(jwks_fetches.load(Ordering::SeqCst), 3);
+    // The refetch for key-2 just happened, so an unknown `kid` inside the minimum refetch
+    // interval must be rejected WITHOUT contacting the identity provider again.
+    assert_eq!(
+        jwks_fetches.load(Ordering::SeqCst),
+        2,
+        "unknown kid within min_jwks_refetch_secs must not trigger another JWKS fetch"
+    );
+
+    // A burst of random `kid` values must not cause any outbound JWKS fetches.
+    for i in 0..20 {
+        let random_key = Es256TestKey::generate(&format!("random-kid-{i}"));
+        let token = random_key.sign(&json!({
+            "iss": issuer_url,
+            "aud": audience,
+            "sub": "svc-attacker",
+            "tenant_id": "tenant-alpha",
+            "exp": now + 600
+        }));
+        let (status, _) = get_runs_with_token(&app, Some(&token)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(
+        jwks_fetches.load(Ordering::SeqCst),
+        2,
+        "random kid burst must be throttled"
+    );
+
+    // Forged signature: a token claiming the trusted `kid` "key-1" but signed by a different key.
+    let forged_key = Es256TestKey::generate("key-1");
+    let forged_token = forged_key.sign(&json!({
+        "iss": issuer_url,
+        "aud": audience,
+        "sub": "svc-forger",
+        "tenant_id": "tenant-alpha",
+        "exp": now + 600
+    }));
+    let (status, _) = get_runs_with_token(&app, Some(&forged_token)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "token with a trusted kid but a forged signature must be rejected"
+    );
+
+    // Not-yet-valid token (`nbf` well beyond the clock leeway) must be rejected.
+    let future_nbf_token = key1.sign(&json!({
+        "iss": issuer_url,
+        "aud": audience,
+        "sub": "svc-alpha",
+        "tenant_id": "tenant-alpha",
+        "nbf": now + 3600,
+        "exp": now + 7200
+    }));
+    let (status, _) = get_runs_with_token(&app, Some(&future_nbf_token)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "token with a future nbf must be rejected"
+    );
+
+    // Missing `exp` must be rejected.
+    let no_exp_token = key1.sign(&json!({
+        "iss": issuer_url,
+        "aud": audience,
+        "sub": "svc-alpha",
+        "tenant_id": "tenant-alpha"
+    }));
+    let (status, _) = get_runs_with_token(&app, Some(&no_exp_token)).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "token without exp must be rejected"
+    );
 
     // 6. Missing `tenant_claim` or unsafe path-traversal `tenant_claim` -> 401 Unauthorized.
     let missing_tenant_token = key1.sign(&json!({
@@ -432,4 +503,34 @@ async fn oidc_jwt_auth_covers_all_validation_and_rotation_cases() {
         StatusCode::UNAUTHORIZED,
         "alg:none token must be rejected"
     );
+}
+
+#[test]
+fn oidc_issuer_must_be_https_except_for_loopback() {
+    let accepted = [
+        "https://idp.example.com",
+        "https://idp.example.com/realms/prod",
+        "http://127.0.0.1:8080",
+        "http://localhost:9000/issuer",
+        "http://[::1]:8443",
+    ];
+    for issuer in accepted {
+        OidcConfig::new(issuer, "aud")
+            .validate()
+            .unwrap_or_else(|err| panic!("issuer '{issuer}' should be accepted: {err}"));
+    }
+
+    let rejected = [
+        "http://idp.example.com",
+        "http://10.0.0.5:8080",
+        "http://localhost.evil.example.com",
+        "http://user@127.0.0.1:8080",
+        "ftp://idp.example.com",
+    ];
+    for issuer in rejected {
+        assert!(
+            OidcConfig::new(issuer, "aud").validate().is_err(),
+            "issuer '{issuer}' must be rejected"
+        );
+    }
 }

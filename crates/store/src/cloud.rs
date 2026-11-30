@@ -140,6 +140,33 @@ impl ObjectStoreArtifactStore {
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
+
+    /// Retrieves the raw bytes stored at `key`, returning `Ok(None)` only when the object does
+    /// not exist. Every other backend failure (network, auth, throttling) is returned as `Err`.
+    pub fn try_get_object(&self, key: &str) -> Result<Option<Vec<u8>>, ContractError> {
+        validate_object_key(key)?;
+        let full = join_prefix(&self.prefix, key);
+        let path = parse_object_path(&full)?;
+        let store = Arc::clone(&self.store);
+
+        self.runtime.execute(async move {
+            let result = match store.get(&path).await {
+                Ok(result) => result,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(err) => {
+                    return Err(ContractError::Validation(format!(
+                        "failed to get object '{full}' from cloud store: {err}"
+                    )))
+                }
+            };
+            let bytes = result.bytes().await.map_err(|err| {
+                ContractError::Validation(format!(
+                    "failed to read object bytes for '{full}': {err}"
+                ))
+            })?;
+            Ok(Some(bytes.to_vec()))
+        })
+    }
 }
 
 #[cfg(feature = "cloud-object-store")]
@@ -171,20 +198,13 @@ impl ArtifactStore for ObjectStoreArtifactStore {
     fn get_object(&self, key: &str) -> Result<Vec<u8>, ContractError> {
         validate_object_key(key)?;
         let full = join_prefix(&self.prefix, key);
-        let path = parse_object_path(&full)?;
-        let store = Arc::clone(&self.store);
 
-        self.runtime.execute(async move {
-            let result = store.get(&path).await.map_err(|err| {
-                ContractError::Validation(format!("artifact object not found '{full}': {err}"))
-            })?;
-            let bytes = result.bytes().await.map_err(|err| {
-                ContractError::Validation(format!(
-                    "failed to read object bytes for '{full}': {err}"
-                ))
-            })?;
-            Ok(bytes.to_vec())
-        })
+        match self.try_get_object(key)? {
+            Some(bytes) => Ok(bytes),
+            None => Err(ContractError::Validation(format!(
+                "artifact object not found '{full}'"
+            ))),
+        }
     }
 
     fn delete_prefix(&self, prefix: &str) -> Result<usize, ContractError> {
@@ -256,6 +276,25 @@ impl ObjectStoreMetadataIndex {
         format!("tenants/{tenant_id}/manifests/{run_id}.json")
     }
 
+    /// Returns whether a manifest exists for `(tenant_id, run_id)`. Backend failures other than
+    /// "not found" are returned as `Err` rather than being treated as absence.
+    pub fn manifest_exists(&self, tenant_id: &str, run_id: &str) -> Result<bool, ContractError> {
+        validate_safe_id(tenant_id)?;
+        validate_safe_id(run_id)?;
+        let full = join_prefix(&self.prefix, &Self::manifest_rel_key(tenant_id, run_id));
+        let path = parse_object_path(&full)?;
+        let store = Arc::clone(&self.store);
+        self.runtime.execute(async move {
+            match store.head(&path).await {
+                Ok(_) => Ok(true),
+                Err(object_store::Error::NotFound { .. }) => Ok(false),
+                Err(err) => Err(ContractError::Validation(format!(
+                    "failed to check manifest '{full}' in cloud store: {err}"
+                ))),
+            }
+        })
+    }
+
     fn manifests_rel_prefix(tenant_id: &str) -> String {
         format!("tenants/{tenant_id}/manifests/")
     }
@@ -302,10 +341,13 @@ impl MetadataIndex for ObjectStoreMetadataIndex {
         let run_owned = run_id.to_owned();
 
         let bytes = self.runtime.execute(async move {
-            let result = store.get(&path).await.map_err(|err| {
-                ContractError::Validation(format!(
-                    "manifest not found for tenant '{tenant_owned}', run '{run_owned}': {err}"
-                ))
+            let result = store.get(&path).await.map_err(|err| match err {
+                object_store::Error::NotFound { .. } => ContractError::Validation(format!(
+                    "manifest not found for tenant '{tenant_owned}', run '{run_owned}'"
+                )),
+                other => ContractError::Validation(format!(
+                    "failed to get manifest for tenant '{tenant_owned}', run '{run_owned}': {other}"
+                )),
             })?;
             let raw = result.bytes().await.map_err(|err| {
                 ContractError::Validation(format!(

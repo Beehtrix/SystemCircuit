@@ -1,3 +1,4 @@
+{{- include "systemcircuit.validate" . -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,13 +9,20 @@ spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
+  {{- if eq .Values.storage.provider "local" }}
+  # A ReadWriteOnce volume cannot be attached to old and new pods at once.
+  strategy:
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "systemcircuit.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- if and (eq .Values.auth.provider "bearer") .Values.auth.bearer.keysJson }}
+        checksum/api-keys: {{ .Values.auth.bearer.keysJson | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -37,11 +45,11 @@ spec:
           args:
             - "serve"
             - "--bind"
-            - {{ .Values.server.bind | quote }}
+            - {{ include "systemcircuit.bind" . | quote }}
             - "--store"
             - {{ include "systemcircuit.storeUri" . | quote }}
             - "--events"
-            - {{ include "systemcircuit.eventBrokerUri" . | quote }}
+            - {{ include "systemcircuit.eventsUri" . | quote }}
             {{- if .Values.server.allowNonLoopback }}
             - "--allow-non-loopback"
             {{- end }}
@@ -56,7 +64,7 @@ spec:
             {{- end }}
           ports:
             - name: http
-              containerPort: {{ .Values.service.targetPort }}
+              containerPort: {{ int .Values.server.port }}
               protocol: TCP
           {{- $envFrom := include "systemcircuit.envFromSecrets" . }}
           {{- if $envFrom }}
@@ -96,7 +104,7 @@ spec:
         {{- if eq .Values.auth.provider "bearer" }}
         - name: api-keys
           secret:
-            secretName: {{ .Values.auth.bearer.existingSecret | quote }}
+            secretName: {{ include "systemcircuit.apiKeysSecretName" . | quote }}
             defaultMode: 0440
             items:
               - key: {{ .Values.auth.bearer.secretKey | default "keys.json" | quote }}

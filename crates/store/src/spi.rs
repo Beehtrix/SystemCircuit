@@ -815,9 +815,11 @@ impl<A: ArtifactStore, M: MetadataIndex> TenantScopedStore<A, M> {
         validate_safe_id(tenant_id)?;
         validate_safe_id(run_id)?;
 
-        self.metadata.delete_manifest(tenant_id, run_id)?;
+        // Delete artifacts first so a partial failure leaves the manifest in place and the
+        // run stays addressable for a retried delete (rather than orphaning its artifacts).
         let prefix = Self::run_prefix(tenant_id, run_id);
         let _ = self.artifacts.delete_prefix(&prefix)?;
+        self.metadata.delete_manifest(tenant_id, run_id)?;
         Ok(())
     }
 

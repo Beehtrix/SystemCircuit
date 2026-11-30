@@ -5,11 +5,16 @@
 # Secrets (`existingSecret`) or cloud workload identity annotations on the
 # ServiceAccount (EKS IRSA / Azure Workload Identity / GKE Workload Identity).
 
-replicaCount: 3
+# Server replicas (ignored when autoscaling.enabled=true). More than one replica
+# (or autoscaling) requires a cloud storage.provider: the "local" provider is a
+# single ReadWriteOnce volume and the chart refuses to render it with >1 replica.
+replicaCount: 1
 
 image:
-  repository: ghcr.io/systemcircuit/systemcircuit
+  # Published by .github/workflows/release.yml (job `container-image`) on `v*` tags.
+  repository: ghcr.io/manish0jha/systemcircuit
   pullPolicy: IfNotPresent
+  # Defaults to .Chart.AppVersion when empty.
   tag: ""
 
 imagePullSecrets: []
@@ -44,15 +49,17 @@ securityContext:
 service:
   type: ClusterIP
   port: 80
-  targetPort: 8090
 
 # -----------------------------------------------------------------------------
 # SystemCircuit Server Runtime Settings (`sc serve`)
 # -----------------------------------------------------------------------------
 server:
-  # Pods bind to 0.0.0.0:8090 inside the cluster network behind Ingress/Mesh + Auth.
-  # Setting allowNonLoopback=true requires auth.provider to be "bearer" or "oidc".
-  bind: "0.0.0.0:8090"
+  # `sc serve --bind <bindAddress>:<port>`. `port` is also the named container
+  # port `http` used by the Service and the liveness/readiness probes.
+  # Pods must bind a non-loopback address to be reachable, so auth.provider
+  # must be "bearer" or "oidc" (the chart refuses to render auth.provider=none).
+  bindAddress: "0.0.0.0"
+  port: 8090
   allowNonLoopback: true
   # Local store mount path used when storage.provider == "local"
   storePath: "/data/runs"
@@ -100,7 +107,17 @@ storage:
     existingSecret: ""
 
 # -----------------------------------------------------------------------------
-# Pluggable Event Bus (`sc serve --events` & `sc worker --from`)
+# Pluggable Event Bus
+#
+# Two separate channels are rendered from these values:
+#   * lifecycle events  -> `sc serve --events` and `sc worker --events`
+#     (CloudEvents published by SystemCircuit: topic / subject / queueName / eventHubName)
+#   * telemetry ingest  -> `sc worker --from`
+#     (raw telemetry the worker consumes: ingestTopic / ingestSubject / ...)
+# They MUST differ, otherwise the worker would consume its own lifecycle events;
+# the chart fails rendering if they resolve to the same destination.
+# `worker.from` overrides the derived ingest URI entirely.
+#
 # Supported providers:
 #   in_memory | nats | kafka | azure_event_hubs | azure_event_grid | aws_sqs | gcp_pubsub
 # -----------------------------------------------------------------------------
@@ -108,38 +125,64 @@ eventBus:
   provider: "in_memory"
 
   nats:
+    # NATS JetStream (the server must run with JetStream enabled, `nats-server -js`).
+    # Streams are created on demand per subject; the worker uses a durable pull consumer.
+    # existingSecret keys (env): SYSTEMCIRCUIT_NATS_TOKEN, or SYSTEMCIRCUIT_NATS_USER +
+    # SYSTEMCIRCUIT_NATS_PASSWORD; SYSTEMCIRCUIT_NATS_TLS=1 to require TLS.
     host: "nats.nats.svc.cluster.local:4222"
-    stream: "SYSTEMCIRCUIT_TRACES"
+    subject: "systemcircuit.events"
+    ingestSubject: "systemcircuit.traces.ingest"
     existingSecret: ""
 
   kafka:
     brokers:
       - "kafka-bootstrap.kafka.svc.cluster.local:9092"
-    topic: "systemcircuit.traces.ingest"
+    topic: "systemcircuit.events"
+    ingestTopic: "systemcircuit.traces.ingest"
+    # Offset namespace of the ingest worker (rendered as `?group_id=` on `--from`). Offsets are
+    # stored by SystemCircuit in the run store, not committed to Kafka; run ONE worker replica.
     groupId: "systemcircuit-workers"
+    # existingSecret keys (env): SYSTEMCIRCUIT_KAFKA_TLS=1, SYSTEMCIRCUIT_KAFKA_SASL_USERNAME,
+    # SYSTEMCIRCUIT_KAFKA_SASL_PASSWORD (SASL/PLAIN).
     existingSecret: ""
 
   azure_event_hubs:
     namespace: ""
-    eventHubName: "systemcircuit-traces"
+    eventHubName: "systemcircuit-events"
+    ingestEventHubName: "systemcircuit-traces"
+    # Consumer group of the ingest worker (rendered as `?consumer_group=` on `--from`).
     consumerGroup: "$Default"
+    # Required. existingSecret key (env): SYSTEMCIRCUIT_EVENTHUBS_CONNECTION_STRING
+    # (namespace or hub connection string; used for SASL/PLAIN over TLS on port 9093).
     existingSecret: ""
 
   azure_event_grid:
-    # Push-only topic endpoint (host[/path], e.g. my-topic.eastus-1.eventgrid.azure.net/api/events)
+    # Push-only topic endpoint (host[/path], e.g. my-topic.eastus-1.eventgrid.azure.net/api/events).
+    # Lifecycle events only; a worker needs an explicit `worker.from`.
     topicEndpoint: ""
+    # existingSecret keys (env): SYSTEMCIRCUIT_EVENTGRID_KEY (topic access key, recommended) or
+    # SYSTEMCIRCUIT_EVENTGRID_TOKEN (Entra ID token; expires and is not refreshed).
     existingSecret: ""
 
   aws_sqs:
     region: "us-east-1"
+    # Quote it (e.g. "123456789012") so YAML keeps it a string.
     accountId: ""
-    queueName: ""
+    queueName: "systemcircuit-events"
+    ingestQueueName: "systemcircuit-traces-ingest"
+    # Prefer IRSA (serviceAccount annotations). Otherwise existingSecret keys (env):
+    # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY. Configure a redrive policy / DLQ on the ingest
+    # queue: messages that fail transiently are left for redelivery.
     existingSecret: ""
 
   gcp_pubsub:
     projectId: ""
-    topic: "systemcircuit-traces"
-    subscription: "systemcircuit-workers"
+    topic: "systemcircuit-events"
+    ingestTopic: "systemcircuit-traces"
+    ingestSubscription: "systemcircuit-workers"
+    # On GKE, Workload Identity is used automatically (metadata server). Otherwise
+    # existingSecret key (env): GOOGLE_OAUTH_ACCESS_TOKEN (static; expires after ~1 hour).
+    # Configure a dead-letter topic on the subscription to cap redeliveries.
     existingSecret: ""
 
 # -----------------------------------------------------------------------------
@@ -151,11 +194,19 @@ auth:
   provider: "bearer"
 
   bearer:
-    # Kubernetes Secret containing SHA-256 hashed API key bindings JSON
-    existingSecret: "systemcircuit-api-keys"
+    # Exactly one of existingSecret / keysJson must be set when provider=bearer.
+    # The keys file stores only SHA-256 hex digests of API keys, never plaintext:
+    #   {"keys":[{"sha256":"<64-hex>","tenant_id":"acme","subject":"ci-bot","scopes":["runs:read"]}]}
+    # Create it with e.g.:
+    #   kubectl create secret generic systemcircuit-api-keys --from-file=keys.json=./keys.json
+    existingSecret: ""
+    # Key inside the Secret that holds the JSON document.
     secretKey: "keys.json"
+    # Alternatively, inline JSON (hashes only); the chart then creates the Secret.
+    keysJson: ""
 
   oidc:
+    # Must be https:// (plain http:// is accepted only for loopback hosts).
     issuerUrl: ""
     audience: "systemcircuit-api"
     tenantClaim: "tenant_id"
@@ -170,11 +221,15 @@ rateLimit:
 
 # -----------------------------------------------------------------------------
 # Pull-Based Telemetry Ingest Worker (`sc worker`)
-# Rendered only when worker.enabled=true AND eventBus.provider is pull-based
-# (not "in_memory" and not push-only "azure_event_grid").
+# Consumes from the ingest channel (`--from`) and publishes lifecycle events to
+# the same URI as `sc serve --events`. Requires a cloud storage.provider (a
+# separate pod cannot share the "local" ReadWriteOnce volume) and either a
+# pull-based eventBus.provider or an explicit `from` URI.
 # -----------------------------------------------------------------------------
 worker:
   enabled: false
+  # Optional explicit `--from` URI; overrides the eventBus.<provider>.ingest* values.
+  from: ""
   replicaCount: 1
   tenant: "local"
   format: "auto"
@@ -190,7 +245,8 @@ worker:
 # Horizontal Pod Autoscaler (HPA)
 # -----------------------------------------------------------------------------
 autoscaling:
-  enabled: true
+  # Requires a cloud storage.provider (see replicaCount).
+  enabled: false
   minReplicas: 3
   maxReplicas: 40
   targetCPUUtilizationPercentage: 65
@@ -212,6 +268,9 @@ autoscaling:
 # -----------------------------------------------------------------------------
 # PodDisruptionBudget (PDB)
 # -----------------------------------------------------------------------------
+# Rendered only when more than one server replica is guaranteed
+# (replicaCount > 1, or autoscaling.minReplicas > 1), so a single-replica
+# install never blocks node drains.
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
@@ -241,13 +300,13 @@ resources:
 livenessProbe:
   httpGet:
     path: /v1/health
-    port: 8090
+    port: http
   initialDelaySeconds: 5
   periodSeconds: 10
 
 readinessProbe:
   httpGet:
     path: /v1/health
-    port: 8090
+    port: http
   initialDelaySeconds: 3
   periodSeconds: 5

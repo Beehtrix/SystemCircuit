@@ -225,6 +225,10 @@ pub enum Commands {
         /// Explicit opt-in allowing non-loopback bind with `--auth none` (emits a loud warning).
         #[arg(long, default_value_t = false)]
         insecure_no_auth: bool,
+        /// Require `runs:read` (GET) / `runs:write` (POST) scopes on API keys and OIDC tokens
+        /// (`runs:*` or `*` grant both). Off by default.
+        #[arg(long, default_value_t = false)]
+        require_scopes: bool,
         /// Event broker URI for lifecycle CloudEvents (`memory://`, `nats://`, `kafka://`,
         /// `eventhubs://`, `eventgrid://`, `sqs://`, `pubsub://`). Defaults to `memory://`.
         #[arg(long, default_value = "memory://")]
@@ -245,6 +249,10 @@ pub enum Commands {
         /// Telemetry adapter format (`auto` or explicit adapter name).
         #[arg(long, default_value = "auto")]
         format: String,
+        /// Where to publish lifecycle CloudEvents (`run.imported`, `import.failed`). Must be a
+        /// different topic/queue/subject than `--from`. Defaults to `memory://` (not published).
+        #[arg(long, default_value = "memory://")]
+        events: String,
         /// Optional maximum number of messages to consume before exiting cleanly.
         #[arg(long)]
         max_messages: Option<usize>,
@@ -499,6 +507,7 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             rate_limit_rps,
             rate_limit_burst,
             insecure_no_auth,
+            require_scopes,
             events,
         } => {
             let bind_addr: SocketAddr = bind.parse().map_err(|err| {
@@ -543,6 +552,7 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
                 oidc,
                 insecure_no_auth,
                 rate_limit,
+                require_scopes,
             };
             cmd_serve_with_config(config)?;
             Ok("{}".to_owned())
@@ -552,10 +562,12 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             store,
             tenant,
             format,
+            events,
             max_messages,
         } => {
             let summary = cmd_worker(WorkerConfig {
                 broker_uri: from,
+                events_uri: events,
                 store_uri: store,
                 tenant_id: tenant,
                 format,

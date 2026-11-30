@@ -13,16 +13,17 @@ pub mod oidc;
 pub mod spi;
 
 pub use events::{
-    build_lifecycle_event, open_event_publisher, run_worker, EventPublisher,
-    InMemoryEventPublisher, WorkerConfig, WorkerSummary, EVENT_SOURCE,
+    build_ingest_event, build_lifecycle_event, is_lifecycle_event_type, open_event_publisher,
+    queue_publisher_for_server, run_worker, EventPublisher, InMemoryEventPublisher,
+    QueuedEventPublisher, WorkerConfig, WorkerSummary, EVENT_SOURCE,
     EVENT_TYPE_COMPARISON_COMPLETED, EVENT_TYPE_IMPORT_FAILED, EVENT_TYPE_RUN_IMPORTED,
-    EVENT_TYPE_SIMULATION_COMPLETED,
+    EVENT_TYPE_SIMULATION_COMPLETED, EVENT_TYPE_TRACE_INGEST,
 };
 #[cfg(feature = "oidc")]
 pub use oidc::OidcJwtAuth;
 pub use oidc::{
     OidcConfig, DEFAULT_OIDC_CLOCK_LEEWAY_SECS, DEFAULT_OIDC_JWKS_CACHE_TTL_SECS,
-    DEFAULT_OIDC_SCOPES_CLAIM, DEFAULT_OIDC_TENANT_CLAIM,
+    DEFAULT_OIDC_MIN_JWKS_REFETCH_SECS, DEFAULT_OIDC_SCOPES_CLAIM, DEFAULT_OIDC_TENANT_CLAIM,
 };
 pub use spi::{
     constant_time_eq, BearerApiKeyAuth, CloudEventV1, EventBrokerConfig, HashedBearerApiKeyAuth,
@@ -45,7 +46,7 @@ use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
 use axum::http::header::{
     HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE,
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -172,14 +173,21 @@ impl ServerRunStore {
                 store.read_manifest(run_id).map_err(ApiError::from_contract)
             }
             #[cfg(feature = "cloud-object-store")]
-            Self::Cloud(store) => store.read_manifest(tenant_id, run_id).map_err(|err| {
-                let msg = err.to_string();
-                if msg.contains("manifest not found") {
-                    ApiError::not_found("RUN_NOT_FOUND", format!("run '{run_id}' not found"))
-                } else {
-                    ApiError::from_contract(err)
+            Self::Cloud(store) => {
+                let exists = store
+                    .metadata()
+                    .manifest_exists(tenant_id, run_id)
+                    .map_err(ApiError::from_contract)?;
+                if !exists {
+                    return Err(ApiError::not_found(
+                        "RUN_NOT_FOUND",
+                        format!("run '{run_id}' not found"),
+                    ));
                 }
-            }),
+                store
+                    .read_manifest(tenant_id, run_id)
+                    .map_err(ApiError::from_contract)
+            }
         }
     }
 
@@ -337,8 +345,8 @@ impl ServerRunStore {
             #[cfg(feature = "cloud-object-store")]
             Self::Cloud(store) => {
                 let key = format!("tenants/{tenant_id}/jobs/{job_id}.json");
-                match store.artifacts().get_object(&key) {
-                    Ok(bytes) => {
+                match store.artifacts().try_get_object(&key)? {
+                    Some(bytes) => {
                         let job: ImportJob = serde_json::from_slice(&bytes).map_err(|err| {
                             ContractError::Serialization(format!(
                                 "failed to parse persisted cloud job record '{key}': {err}"
@@ -346,17 +354,169 @@ impl ServerRunStore {
                         })?;
                         Ok(Some(job))
                     }
-                    Err(err) => {
-                        if err.to_string().contains("not found") {
-                            Ok(None)
-                        } else {
-                            Err(err)
-                        }
-                    }
+                    None => Ok(None),
                 }
             }
         }
     }
+
+    #[cfg_attr(
+        not(any(
+            feature = "nats",
+            feature = "kafka",
+            feature = "eventhubs",
+            feature = "sqs",
+            feature = "pubsub"
+        )),
+        allow(dead_code)
+    )]
+    /// Returns whether `run_id` already has a manifest in `tenant_id`'s partition.
+    pub(crate) fn run_exists(&self, tenant_id: &str, run_id: &str) -> Result<bool, ContractError> {
+        validate_safe_id(tenant_id)?;
+        validate_safe_id(run_id)?;
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                Ok(store.root().join(run_id).join(MANIFEST_FILENAME).is_file())
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.metadata().manifest_exists(tenant_id, run_id),
+        }
+    }
+
+    #[cfg_attr(
+        not(any(
+            feature = "nats",
+            feature = "kafka",
+            feature = "eventhubs",
+            feature = "sqs",
+            feature = "pubsub"
+        )),
+        allow(dead_code)
+    )]
+    /// Deletes a (possibly partially written) run from `tenant_id`'s partition.
+    pub(crate) fn delete_run(&self, tenant_id: &str, run_id: &str) -> Result<(), ContractError> {
+        validate_safe_id(tenant_id)?;
+        validate_safe_id(run_id)?;
+        match self {
+            Self::Local(base) => tenant_store(base, tenant_id)?.delete_run(run_id),
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.delete_run(tenant_id, run_id),
+        }
+    }
+
+    #[cfg_attr(
+        not(any(
+            feature = "nats",
+            feature = "kafka",
+            feature = "eventhubs",
+            feature = "sqs",
+            feature = "pubsub"
+        )),
+        allow(dead_code)
+    )]
+    /// Reads a small worker bookkeeping record (e.g. Kafka consumer offsets) by `name`.
+    ///
+    /// `name` is a `/`-separated list of safe identifiers. Local stores keep these under
+    /// `<root>/.worker-state/`, cloud stores under `worker-state/`; neither is listed as a run.
+    pub(crate) fn get_worker_state(&self, name: &str) -> Result<Option<Vec<u8>>, ContractError> {
+        let rel = validate_worker_state_name(name)?;
+        match self {
+            Self::Local(base) => {
+                let path = base
+                    .root()
+                    .join(".worker-state")
+                    .join(format!("{rel}.json"));
+                match std::fs::read(&path) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(ContractError::Validation(format!(
+                        "failed to read worker state '{}': {err}",
+                        path.display()
+                    ))),
+                }
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store
+                .artifacts()
+                .try_get_object(&format!("worker-state/{rel}.json")),
+        }
+    }
+
+    #[cfg_attr(
+        not(any(
+            feature = "nats",
+            feature = "kafka",
+            feature = "eventhubs",
+            feature = "sqs",
+            feature = "pubsub"
+        )),
+        allow(dead_code)
+    )]
+    /// Writes a small worker bookkeeping record by `name` (see [`Self::get_worker_state`]).
+    pub(crate) fn put_worker_state(&self, name: &str, bytes: &[u8]) -> Result<(), ContractError> {
+        let rel = validate_worker_state_name(name)?;
+        match self {
+            Self::Local(base) => {
+                let path = base
+                    .root()
+                    .join(".worker-state")
+                    .join(format!("{rel}.json"));
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        ContractError::Validation(format!(
+                            "failed to create worker state directory '{}': {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                let tmp = path.with_extension("json.tmp");
+                std::fs::write(&tmp, bytes)
+                    .and_then(|()| std::fs::rename(&tmp, &path))
+                    .map_err(|err| {
+                        ContractError::Validation(format!(
+                            "failed to write worker state '{}': {err}",
+                            path.display()
+                        ))
+                    })
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => {
+                let _ = store
+                    .artifacts()
+                    .put_object(&format!("worker-state/{rel}.json"), bytes)?;
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "nats",
+        feature = "kafka",
+        feature = "eventhubs",
+        feature = "sqs",
+        feature = "pubsub"
+    )),
+    allow(dead_code)
+)]
+fn validate_worker_state_name(name: &str) -> Result<String, ContractError> {
+    let segments: Vec<&str> = name.split('/').collect();
+    if segments.is_empty() || segments.len() > 8 {
+        return Err(ContractError::Validation(format!(
+            "invalid worker state name '{name}'"
+        )));
+    }
+    for segment in &segments {
+        validate_safe_id(segment)?;
+        if segment.starts_with('.') {
+            return Err(ContractError::Validation(format!(
+                "invalid worker state name segment '{segment}'"
+            )));
+        }
+    }
+    Ok(segments.join("/"))
 }
 
 /// Runtime configuration for the SystemCircuit HTTP v1 server.
@@ -382,6 +542,10 @@ pub struct ServerConfig {
     pub insecure_no_auth: bool,
     /// Optional per-tenant token-bucket rate limit (`None` = unlimited for local/test defaults).
     pub rate_limit: Option<RateLimitConfig>,
+    /// Enforce `runs:read` (GET) / `runs:write` (POST) scopes on authenticated principals.
+    /// `runs:*` and `*` grant both. Defaults to `false` (any authenticated principal has full
+    /// access to its own tenant).
+    pub require_scopes: bool,
 }
 
 impl Default for ServerConfig {
@@ -397,6 +561,7 @@ impl Default for ServerConfig {
             oidc: None,
             insecure_no_auth: false,
             rate_limit: None,
+            require_scopes: false,
         }
     }
 }
@@ -563,9 +728,17 @@ pub async fn serve(config: ServerConfig) -> Result<(), ContractError> {
         Some(uri) => EventBrokerConfig::from_uri(uri)?,
         None => EventBrokerConfig::InMemory,
     };
-    let publisher = open_event_publisher(&broker_config)?;
+    let publisher = queue_publisher_for_server(open_event_publisher(&broker_config)?)?;
 
-    let router = build_router_full(store, auth, rate_limiter, publisher);
+    let router = build_router_with_router_options(
+        store,
+        auth,
+        rate_limiter,
+        publisher,
+        RouterOptions {
+            require_scopes: config.require_scopes,
+        },
+    );
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
@@ -881,23 +1054,87 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// Maximum number of job records (and their idempotency keys) kept in memory. Older records are
+/// evicted first; persisted job records remain readable via `GET /v1/jobs/{job_id}`.
+const MAX_TRACKED_JOBS: usize = 10_000;
+
+/// Maximum accepted `Idempotency-Key` length in bytes.
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 256;
+
 #[derive(Debug, Default)]
 struct JobRegistryInner {
     jobs: BTreeMap<(String, String), ImportJob>,
     idempotency: BTreeMap<(String, String), String>,
+    /// Idempotency key registered for each job, used to drop the key when the job is evicted.
+    job_keys: BTreeMap<(String, String), String>,
+    /// Insertion order for bounded eviction.
+    order: std::collections::VecDeque<(String, String)>,
 }
 
 /// Thread-safe, tenant-scoped in-memory registry for asynchronous import jobs and
 /// `Idempotency-Key` deduplication.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct JobRegistry {
     inner: Arc<Mutex<JobRegistryInner>>,
     next_seq: Arc<AtomicU64>,
 }
 
 impl JobRegistry {
+    /// Creates a registry whose job sequence starts at the current Unix time in microseconds, so
+    /// job IDs (and the persisted `jobs/<job_id>.json` records) stay unique across restarts.
+    fn new() -> Self {
+        let start = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX / 2));
+        Self {
+            inner: Arc::new(Mutex::new(JobRegistryInner::default())),
+            next_seq: Arc::new(AtomicU64::new(start)),
+        }
+    }
+
     fn next_sequence(&self) -> u64 {
         self.next_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Atomically registers `job`, or returns the job already registered for
+    /// `(tenant_id, idempotency_key)` without inserting anything.
+    fn insert_queued_or_existing(
+        &self,
+        tenant_id: &str,
+        job: ImportJob,
+        idempotency_key: Option<String>,
+    ) -> Option<ImportJob> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tenant = tenant_id.to_owned();
+        if let Some(ref key) = idempotency_key {
+            if let Some(existing_id) = guard.idempotency.get(&(tenant.clone(), key.clone())) {
+                if let Some(existing) = guard.jobs.get(&(tenant.clone(), existing_id.clone())) {
+                    return Some(existing.clone());
+                }
+            }
+        }
+        let job_key = (tenant.clone(), job.job_id.clone());
+        if let Some(key) = idempotency_key {
+            guard
+                .idempotency
+                .insert((tenant.clone(), key.clone()), job.job_id.clone());
+            guard.job_keys.insert(job_key.clone(), key);
+        }
+        guard.jobs.insert(job_key.clone(), job);
+        guard.order.push_back(job_key);
+        while guard.jobs.len() > MAX_TRACKED_JOBS {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            guard.jobs.remove(&oldest);
+            if let Some(key) = guard.job_keys.remove(&oldest) {
+                guard.idempotency.remove(&(oldest.0.clone(), key));
+            }
+        }
+        None
     }
 
     fn lookup_idempotent(&self, tenant_id: &str, key: &str) -> Option<ImportJob> {
@@ -908,20 +1145,6 @@ impl JobRegistry {
         let tenant = tenant_id.to_owned();
         let job_id = guard.idempotency.get(&(tenant.clone(), key.to_owned()))?;
         guard.jobs.get(&(tenant, job_id.clone())).cloned()
-    }
-
-    fn insert_queued(&self, tenant_id: &str, job: ImportJob, idempotency_key: Option<String>) {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tenant = tenant_id.to_owned();
-        if let Some(key) = idempotency_key {
-            guard
-                .idempotency
-                .insert((tenant.clone(), key), job.job_id.clone());
-        }
-        guard.jobs.insert((tenant, job.job_id.clone()), job);
     }
 
     fn mark_succeeded(&self, tenant_id: &str, job_id: &str, trace_ids: Vec<String>) {
@@ -974,6 +1197,7 @@ struct AppState {
     auth: Arc<dyn TenantAuthProvider>,
     rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
     publisher: Arc<dyn EventPublisher>,
+    require_scopes: bool,
 }
 
 /// Builds the HTTP v1 [`Router`] backed by `store` using [`LoopbackNoAuth`] and no rate limiter.
@@ -1020,17 +1244,42 @@ pub fn build_router_full(
     rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
     publisher: Arc<dyn EventPublisher>,
 ) -> Router {
+    build_router_with_router_options(
+        store,
+        auth,
+        rate_limiter,
+        publisher,
+        RouterOptions::default(),
+    )
+}
+
+/// Optional HTTP router behaviors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouterOptions {
+    /// Enforce `runs:read` / `runs:write` scopes (see [`ServerConfig::require_scopes`]).
+    pub require_scopes: bool,
+}
+
+/// Builds the HTTP v1 [`Router`] with explicit [`RouterOptions`].
+pub fn build_router_with_router_options(
+    store: ServerRunStore,
+    auth: Arc<dyn TenantAuthProvider>,
+    rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
+    publisher: Arc<dyn EventPublisher>,
+    options: RouterOptions,
+) -> Router {
     let ingest_policy = IngestPolicy::default();
     let max_body = ingest_policy.limits.max_payload_bytes.saturating_add(1024);
 
     let state = AppState {
         store,
-        jobs: JobRegistry::default(),
+        jobs: JobRegistry::new(),
         environment_policy: EnvironmentPolicy::default(),
         ingest_policy,
         auth,
         rate_limiter,
         publisher,
+        require_scopes: options.require_scopes,
     };
 
     let protected = Router::new()
@@ -1083,23 +1332,56 @@ async fn auth_and_rate_limit_middleware(
     };
 
     let auth_provider = Arc::clone(&state.auth);
+    let provider_name = auth_provider.provider_name();
     let tenant = match tokio::task::spawn_blocking(move || {
         auth_provider.authenticate(auth_header.as_deref())
     })
     .await
     {
         Ok(Ok(ctx)) => ctx,
-        Ok(Err(err)) => return unauthorized_response(&err.to_string()),
+        Ok(Err(err)) => {
+            // Details (IdP URLs, upstream errors) stay in the server log, never in the response.
+            eprintln!("systemcircuit: authentication failed ({provider_name}): {err}");
+            return unauthorized_response(UNAUTHORIZED_MESSAGE);
+        }
         Err(err) => {
-            return unauthorized_response(&format!("authentication task failed: {err}"));
+            eprintln!("systemcircuit: authentication task failed ({provider_name}): {err}");
+            return unauthorized_response(UNAUTHORIZED_MESSAGE);
         }
     };
 
-    if let Err(err) = validate_safe_id(&tenant.tenant_id) {
-        return unauthorized_response(&format!(
-            "authenticated tenant_id '{}' is invalid: {err}",
-            tenant.tenant_id
-        ));
+    if validate_safe_id(&tenant.tenant_id).is_err() {
+        eprintln!("systemcircuit: authenticated principal has an invalid tenant_id");
+        return unauthorized_response(UNAUTHORIZED_MESSAGE);
+    }
+
+    // `local` is the store-root tenant used by unauthenticated (`--auth none`) mode; an
+    // authenticated principal must never alias it.
+    if tenant.tenant_id == LOCAL_TENANT_ID && provider_name != LoopbackNoAuth.provider_name() {
+        eprintln!(
+            "systemcircuit: rejected authenticated principal using reserved tenant_id '{LOCAL_TENANT_ID}'"
+        );
+        return unauthorized_response(UNAUTHORIZED_MESSAGE);
+    }
+
+    if state.require_scopes {
+        let needed = if matches!(*req.method(), Method::GET | Method::HEAD) {
+            SCOPE_RUNS_READ
+        } else {
+            SCOPE_RUNS_WRITE
+        };
+        let granted = tenant
+            .scopes
+            .iter()
+            .any(|scope| scope == needed || scope == SCOPE_RUNS_ALL || scope == "*");
+        if !granted {
+            return ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "INSUFFICIENT_SCOPE",
+                message: format!("this operation requires the '{needed}' scope"),
+            }
+            .into_response();
+        }
     }
 
     if let Some(ref limiter) = state.rate_limiter {
@@ -1114,6 +1396,21 @@ async fn auth_and_rate_limit_middleware(
     req.extensions_mut().insert(tenant);
     next.run(req).await
 }
+
+/// Generic body returned for every authentication failure.
+const UNAUTHORIZED_MESSAGE: &str = "missing or invalid credentials";
+
+/// Tenant identifier used by unauthenticated (`--auth none`) mode; reserved otherwise.
+const LOCAL_TENANT_ID: &str = "local";
+
+/// Scope required for read-only (`GET`/`HEAD`) routes when scope enforcement is enabled.
+pub const SCOPE_RUNS_READ: &str = "runs:read";
+
+/// Scope required for mutating (`POST`) routes when scope enforcement is enabled.
+pub const SCOPE_RUNS_WRITE: &str = "runs:write";
+
+/// Scope granting both [`SCOPE_RUNS_READ`] and [`SCOPE_RUNS_WRITE`].
+pub const SCOPE_RUNS_ALL: &str = "runs:*";
 
 fn unauthorized_response(message: &str) -> Response {
     let body = ApiErrorBody {
@@ -1137,6 +1434,19 @@ fn rate_limited_response(message: &str) -> Response {
         .headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from_static("1"));
     response
+}
+
+fn extract_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+    let key = extract_optional_header(headers, HEADER_IDEMPOTENCY_KEY)?;
+    if let Some(ref value) = key {
+        if value.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(ApiError::bad_request(
+                "INVALID_IDEMPOTENCY_KEY",
+                format!("Idempotency-Key must be at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(key)
 }
 
 fn tenant_store(
@@ -1364,7 +1674,7 @@ async fn handle_post_import(
 
     let format = normalize_requested_format(query.format.as_deref())?;
 
-    let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
     if let Some(ref key) = idempotency_key {
         if let Some(existing) = state.jobs.lookup_idempotent(&tenant.tenant_id, key) {
             return Ok((
@@ -1390,9 +1700,20 @@ async fn handle_post_import(
         trace_ids: Vec::new(),
         error: None,
     };
-    state
-        .jobs
-        .insert_queued(&tenant.tenant_id, job.clone(), idempotency_key);
+    if let Some(existing) =
+        state
+            .jobs
+            .insert_queued_or_existing(&tenant.tenant_id, job.clone(), idempotency_key)
+    {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(ImportAcceptedResponse {
+                job_id: existing.job_id,
+                run_id: existing.run_id,
+                status: existing.status,
+            }),
+        ));
+    }
     persist_job_async(store.clone(), tenant.tenant_id.clone(), job).await;
 
     spawn_import_job(
@@ -1422,6 +1743,17 @@ async fn handle_post_cloudevents(
     Json(event): Json<CloudEventV1>,
 ) -> Result<(StatusCode, Json<CloudEventAcceptedResponse>), ApiError> {
     event.validate().map_err(ApiError::from_contract)?;
+    if is_lifecycle_event_type(&event.event_type) {
+        // Ingesting SystemCircuit's own lifecycle notifications would create a feedback loop
+        // (e.g. an Event Grid subscription routing `run.imported` back to this endpoint).
+        return Err(ApiError::bad_request(
+            "LIFECYCLE_EVENT_NOT_INGESTIBLE",
+            format!(
+                "CloudEvent type '{}' is a SystemCircuit lifecycle notification and cannot be ingested; send telemetry as '{EVENT_TYPE_TRACE_INGEST}' (or any non-SystemCircuit type)",
+                event.event_type
+            ),
+        ));
+    }
 
     let format = normalize_requested_format(event.systemcircuitformat.as_deref())?;
     let payload_bytes = event
@@ -1429,7 +1761,7 @@ async fn handle_post_cloudevents(
         .map_err(ApiError::from_contract)?;
     enforce_payload_limit(&payload_bytes, state.ingest_policy.limits.max_payload_bytes)?;
 
-    let idempotency_key = extract_optional_header(&headers, HEADER_IDEMPOTENCY_KEY)?;
+    let idempotency_key = extract_idempotency_key(&headers)?;
     if let Some(ref key) = idempotency_key {
         if let Some(existing) = state.jobs.lookup_idempotent(&tenant.tenant_id, key) {
             return Ok((
@@ -1459,9 +1791,21 @@ async fn handle_post_cloudevents(
         trace_ids: Vec::new(),
         error: None,
     };
-    state
-        .jobs
-        .insert_queued(&tenant.tenant_id, job.clone(), idempotency_key);
+    if let Some(existing) =
+        state
+            .jobs
+            .insert_queued_or_existing(&tenant.tenant_id, job.clone(), idempotency_key)
+    {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(CloudEventAcceptedResponse {
+                event_id: event.id,
+                job_id: existing.job_id,
+                run_id: existing.run_id,
+                status: existing.status,
+            }),
+        ));
+    }
     persist_job_async(store.clone(), tenant.tenant_id.clone(), job).await;
 
     spawn_import_job(
@@ -1908,6 +2252,93 @@ fn ingest_and_store_with_format(
     persist_normalized_run(store, tenant_id, &normalized, raw_bytes, run_id)
 }
 
+#[cfg_attr(
+    not(any(
+        feature = "nats",
+        feature = "kafka",
+        feature = "eventhubs",
+        feature = "sqs",
+        feature = "pubsub"
+    )),
+    allow(dead_code)
+)]
+/// Outcome of a worker ingest attempt, classified for broker acknowledgement.
+#[derive(Debug)]
+pub(crate) enum WorkerIngestOutcome {
+    /// The run was imported; contains its trace IDs.
+    Imported(Vec<String>),
+    /// A run with this ID already exists (redelivery of an already-imported message).
+    Duplicate,
+    /// The payload can never be imported (malformed, over limits, no traces). Acknowledge it.
+    Permanent(ContractError),
+    /// A storage failure that may succeed later. Do not acknowledge; let the broker redeliver.
+    Transient(ContractError),
+}
+
+#[cfg_attr(
+    not(any(
+        feature = "nats",
+        feature = "kafka",
+        feature = "eventhubs",
+        feature = "sqs",
+        feature = "pubsub"
+    )),
+    allow(dead_code)
+)]
+/// Worker variant of [`ingest_and_store_with_format`] that separates payload errors (permanent)
+/// from storage errors (transient), treats an existing run as a duplicate delivery, and removes
+/// partially written runs before reporting a transient failure so the retry starts clean.
+pub(crate) fn worker_ingest(
+    store: &ServerRunStore,
+    tenant_id: &str,
+    base_policy: &IngestPolicy,
+    raw_bytes: &[u8],
+    format: &str,
+    run_id: &str,
+) -> WorkerIngestOutcome {
+    if let Err(err) = validate_safe_id(run_id).and_then(|()| validate_safe_id(tenant_id)) {
+        return WorkerIngestOutcome::Permanent(err);
+    }
+
+    let mut policy = base_policy.clone();
+    run_id.clone_into(&mut policy.run_id);
+
+    let registry = AdapterRegistry::default_builtin();
+    let normalized = match registry.normalize_with_format(format, raw_bytes, &policy) {
+        Ok(normalized) => normalized,
+        Err(err) => return WorkerIngestOutcome::Permanent(err),
+    };
+    let analyzed = match analyze_normalized_run(&normalized) {
+        Ok(analyzed) => analyzed,
+        Err(err) => return WorkerIngestOutcome::Permanent(err),
+    };
+
+    match store.run_exists(tenant_id, run_id) {
+        Ok(true) => return WorkerIngestOutcome::Duplicate,
+        Ok(false) => {}
+        Err(err) => return WorkerIngestOutcome::Transient(err),
+    }
+
+    match write_analyzed_run(store, tenant_id, &normalized, &analyzed, raw_bytes, run_id) {
+        Ok(trace_ids) => WorkerIngestOutcome::Imported(trace_ids),
+        Err(err) => {
+            // A concurrent worker may have imported the same message between our existence
+            // check and `init_run`.
+            if matches!(store.run_exists(tenant_id, run_id), Ok(true))
+                && err.to_string().contains("already exists")
+            {
+                return WorkerIngestOutcome::Duplicate;
+            }
+            if let Err(cleanup_err) = store.delete_run(tenant_id, run_id) {
+                eprintln!(
+                    "systemcircuit worker: failed to clean up partial run '{run_id}' for tenant '{tenant_id}': {cleanup_err}"
+                );
+            }
+            WorkerIngestOutcome::Transient(err)
+        }
+    }
+}
+
 fn persist_normalized_run(
     store: &ServerRunStore,
     tenant_id: &str,
@@ -1915,6 +2346,17 @@ fn persist_normalized_run(
     raw_bytes: &[u8],
     run_id: &str,
 ) -> Result<Vec<String>, ContractError> {
+    let analyzed = analyze_normalized_run(normalized)?;
+    write_analyzed_run(store, tenant_id, normalized, &analyzed, raw_bytes, run_id)
+}
+
+type AnalyzedTrace = (GraphSnapshot, PathResult, AttributionReport);
+
+/// Pure (storage-free) graph construction and analysis; any error here is a property of the
+/// payload itself and will never succeed on retry.
+fn analyze_normalized_run(
+    normalized: &systemcircuit_ingest::NormalizedRun,
+) -> Result<Vec<AnalyzedTrace>, ContractError> {
     let graph_policy = GraphPolicy::from_run(normalized);
     let built = build_run_graphs(normalized, &graph_policy)?;
 
@@ -1926,17 +2368,30 @@ fn persist_normalized_run(
     }
     snapshots.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));
 
-    let mut analyzed: Vec<(GraphSnapshot, PathResult, AttributionReport)> =
-        Vec::with_capacity(snapshots.len());
-    let mut trace_ids = Vec::with_capacity(snapshots.len());
+    let mut analyzed: Vec<AnalyzedTrace> = Vec::with_capacity(snapshots.len());
 
     for snapshot in snapshots {
         validate_safe_id(&snapshot.trace_id)?;
         let path_result = critical_path(&snapshot, None)?;
         let attribution = attribute_trace(&snapshot, &path_result)?;
-        trace_ids.push(snapshot.trace_id.clone());
         analyzed.push((snapshot, path_result, attribution));
     }
+    Ok(analyzed)
+}
+
+/// Persists an analyzed run. Errors here come from the storage backend.
+fn write_analyzed_run(
+    store: &ServerRunStore,
+    tenant_id: &str,
+    normalized: &systemcircuit_ingest::NormalizedRun,
+    analyzed: &[AnalyzedTrace],
+    raw_bytes: &[u8],
+    run_id: &str,
+) -> Result<Vec<String>, ContractError> {
+    let trace_ids: Vec<String> = analyzed
+        .iter()
+        .map(|(snapshot, _, _)| snapshot.trace_id.clone())
+        .collect();
 
     store.init_run(
         tenant_id,
@@ -1946,7 +2401,7 @@ fn persist_normalized_run(
     )?;
     store.write_raw_artifact(tenant_id, run_id, "traces/input.otlp", raw_bytes)?;
 
-    for (snapshot, path_result, attribution) in &analyzed {
+    for (snapshot, path_result, attribution) in analyzed {
         let tid = &snapshot.trace_id;
         store.write_json_artifact(tenant_id, run_id, &format!("graphs/{tid}.json"), snapshot)?;
         store.write_json_artifact(

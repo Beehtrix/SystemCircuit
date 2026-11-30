@@ -3023,6 +3023,8 @@ dependencies = [
  "reqwest",
  "ring",
  "rskafka",
+ "rustls 0.21.12",
+ "rustls-native-certs 0.7.3",
  "serde",
  "serde_json",
  "systemcircuit-analysis",
