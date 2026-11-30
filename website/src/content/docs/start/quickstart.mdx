@@ -73,8 +73,7 @@ On Windows, use PowerShell 7 or later. The commands that save JSON to a file use
      "manifest_artifacts": {
        "analysis/00000000000000000000000000000001.attribution.json": "59e829f0...",
        "analysis/00000000000000000000000000000001.path.json": "2c760f9d...",
-       "graphs/00000000000000000000000000000001.json": "a5cb85c0...",
-       "traces/input.json": "a47697ce..."
+       "graphs/00000000000000000000000000000001.json": "a5cb85c0..."
      },
      "run_id": "worked-example",
      "schema_version": "1.0.0",
@@ -84,6 +83,8 @@ On Windows, use PowerShell 7 or later. The commands that save JSON to a file use
      "workload_id": "worked-example-v1"
    }
    ```
+
+   This file is a pre-built `GraphSnapshot`, so the run stores only the graph and its analysis. When you import an OTLP or vendor trace, the run also stores `traces/normalized.json`, the normalized and redacted trace; the raw file is never stored.
 
    Run IDs must be unique within a store. Importing a second time with the same `--run` fails with `run already exists`.
 
@@ -233,12 +234,12 @@ On Windows, use PowerShell 7 or later. The commands that save JSON to a file use
      ],
      "unmatched_baseline_operations": [],
      "unmatched_candidate_operations": [],
-     "warnings": [],
+     "warnings": [{ "code": "INFERRED_SIBLING_ORDER" }],
      "provenance": "DERIVED"
    }
    ```
 
-   Each run holds a single trace, so every distribution has `sample_count: 1`. With real workloads you import many traces per run. `order.payment` is a 1:N mapping: one C# span (`Payment.Authorize`) maps to two Rust spans (`payment.authorize` and `payment.limit_check`). See [Comparing runs](/SystemCircuit/learn/comparing-runs/).
+   These are plain OpenTelemetry traces with parent/child spans only, so the order of sibling spans is inferred from their timestamps; the `INFERRED_SIBLING_ORDER` warning says so. Each run holds a single trace, so every distribution has `sample_count: 1`. With real workloads you import many traces per run. `order.payment` is a 1:N mapping: one C# span (`Payment.Authorize`) maps to two Rust spans (`payment.authorize` and `payment.limit_check`). See [Comparing runs](/SystemCircuit/learn/comparing-runs/).
 
 6. **Open the results in a browser.**
 

@@ -38,7 +38,7 @@ The v1 contracts may still change before `v1.0.0`.
 | `CompletenessStatus` | `complete`, `partial_missing_spans` (for example dangling parent references), `sampled` (collected under a sampling policy), `incomplete_unknown_gap` (unexplained gaps) |
 | `ClockQuality` | `monotonic_local`, `synchronized_utc`, `unsynchronized_skew_suspected`, `unknown` |
 | `NodeStatus` | `ok`, `error` (error or timeout), `unset` (instrumentation set no status), `unknown` |
-| `EdgeType` | `parent_of` (containment; not by itself happens-before), `follows_from` (explicit happens-before), `awaits` (target blocks on source), `message` (async producer to consumer), `resource_dependency`, `inferred` (heuristic; lower confidence) |
+| `EdgeType` | `parent_of` (containment; not by itself happens-before, but the critical-path analysis derives containment-completion and sibling-sequencing dependencies from it and from timestamps), `follows_from` (explicit happens-before), `awaits` (target blocks on source), `message` (async producer to consumer), `resource_dependency`, `inferred` (heuristic; lower confidence) |
 
 Note that `EvidenceClass` is upper case and every other enum is lower snake case.
 
@@ -208,5 +208,8 @@ These have Rust types in `systemcircuit-contracts` and appear in API responses, 
 | `SimulationResult` | Output of `sc simulate` and `POST /v1/simulations` |
 | `RunManifest` (in `systemcircuit-store`) | `manifest.json`, `GET /v1/runs/{run_id}/manifest` |
 | `PathResult`, `AttributionReport` (in `systemcircuit-analysis`) | `sc graph`, `GET /v1/runs/{run_id}/graphs/{trace_id}` |
+| Normalized trace | `traces/normalized.json` in each run imported from telemetry: the normalized, redacted spans (allowlisted attributes only) and `input_sha256`, the SHA-256 of the exact submitted bytes |
+
+`PathResult` includes `outcome_node_id`: the node the critical path ends at. When no outcome is requested and the trace has a parent/child hierarchy with exactly one root, it is that root span. Its `warnings` can include `INFERRED_SIBLING_ORDER` (confidence capped at `high`) and `CAUSALITY_CONFLICT` (an explicit blocking edge contradicted by timestamps was ignored; confidence capped at `medium`). See [Core concepts](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
 
 Their fields are listed in the [HTTP API reference](/SystemCircuit/reference/http-api/) and in `schemas/openapi.v1.yaml` (which has some known differences from the code, listed on that page).

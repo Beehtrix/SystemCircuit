@@ -10,7 +10,7 @@ Usage: sc <COMMAND>
 
 Commands:
   version     Print CLI and contract schema version metadata as deterministic JSON
-  import      Import a telemetry trace bundle or pre-built GraphSnapshot into the local run store
+  import      Import a telemetry trace bundle (OTLP, Datadog, Elastic, Grafana, New Relic, Kusto, Splunk, Chronicle) or pre-built GraphSnapshot into the local run store
   plugins     Print registered telemetry adapters, storage backends, and event brokers as deterministic JSON
   graph       Print the stored GraphSnapshot, critical-path PathResult, and AttributionReport as JSON
   export      Verify SHA-256 run integrity and export the verified bundle to a destination directory
@@ -79,7 +79,9 @@ With `--format auto`, a JSON object that has `nodes`, `edges`, and `trace_id` ke
 
 Output: `schema_version`, `run_id`, `source_revision`, `workload_id`, `trace_ids`, `manifest_artifacts` (path to SHA-256), and `warnings`.
 
-The run directory contains `manifest.json`, `traces/input.json` (the raw input), `graphs/<trace_id>.json`, `analysis/<trace_id>.path.json`, and `analysis/<trace_id>.attribution.json`.
+The run directory contains `manifest.json`, `traces/normalized.json` (the normalized, redacted trace with only allowlisted attributes, plus `input_sha256`, the SHA-256 of the exact input bytes), `graphs/<trace_id>.json`, `analysis/<trace_id>.path.json`, and `analysis/<trace_id>.attribution.json`. The raw input file is not stored. A pre-built `GraphSnapshot` import stores only the graph and its analysis, with no `traces/` entry.
+
+Import warnings include the critical-path warnings `INFERRED_SIBLING_ORDER` (sibling ordering inferred from timestamps) and `CAUSALITY_CONFLICT` (an explicit blocking edge ignored because its timestamps contradict it). See [Core concepts](/SystemCircuit/learn/concepts/#warnings).
 
 ```bash
 sc import fixtures/synthetic/otlp/valid_order_trace.otlp.json --run baseline-v1 --source-revision 4f5aaad
@@ -91,12 +93,14 @@ Lists the telemetry adapters, storage backend schemes, and event broker schemes 
 
 ```bash
 sc plugins
-# {"event_brokers":["memory","kafka","eventhubs","eventgrid","sqs","pubsub","nats"],"schema_version":"1.0.0","storage_backends":["file","s3","azblob","gcs","s3-compatible"],"telemetry_adapters":["chronicle","datadog","elastic","grafana","kusto","newrelic","otlp","splunk"]}
+# {"event_brokers":["memory","kafka","eventhubs","eventgrid","sqs","pubsub","nats"],"schema_version":"1.0.0","storage_backends":["file","s3","azblob","gcs"],"telemetry_adapters":["chronicle","datadog","elastic","grafana","kusto","newrelic","otlp","splunk"]}
 ```
+
+S3-compatible stores (MinIO, LocalStack, R2) use the `s3` backend with `s3://<bucket>?endpoint=<url>`.
 
 ## sc graph
 
-Verifies the run's SHA-256 integrity, then prints the stored graph, critical path, and attribution for one trace.
+Prints the stored graph, critical path, and attribution for one trace. Each artifact is checked against its SHA-256 digest in the run manifest as it is read; a mismatch fails with `artifact integrity check failed`.
 
 | Flag | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -159,7 +163,7 @@ See [Comparing runs](/SystemCircuit/learn/comparing-runs/) and [Data contracts](
 
 ## sc simulate
 
-Overrides one node's duration on a fixed graph and recomputes the critical path. Prints a `SimulationResult` with `provenance: "SIMULATED"`. Verifies run integrity first.
+Overrides one node's duration on a fixed graph and recomputes the critical path. The dependencies, including those derived from parent/child spans and timestamps, come from the observed trace; only the duration changes. Prints a `SimulationResult` with `provenance: "SIMULATED"`. Verifies run integrity first.
 
 | Flag | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -207,7 +211,7 @@ sc experiment plan manifest.json --now-utc 2026-11-29T12:00:00Z
 
 ## sc experiment run
 
-Applies the same checks as `plan`, but fails closed: a denied manifest prints the reason on stderr and exits `1`. On success it prints `schema_version`, `experiment_id`, `manifest_hash`, `target`, `action`, `environment`, `checked_at_utc`, `authorized: true`, and `evidence_class: "EXPERIMENTAL"`.
+Authorizes a manifest for execution as a dry run: it applies the same policy, approval, and expiry checks as `plan`, then exits without running the experiment. It fails closed: a denied manifest prints the reason on stderr and exits `1`. On success it prints `schema_version`, `experiment_id`, `manifest_hash`, `target`, `action`, `environment`, `checked_at_utc`, `authorized: true`, `status: "authorized_dry_run"`, and `evidence_class: "EXPERIMENTAL"`.
 
 | Argument or flag | Type | Default | Meaning |
 | --- | --- | --- | --- |
@@ -215,7 +219,7 @@ Applies the same checks as `plan`, but fails closed: a denied manifest prints th
 | `--now-utc <TS>` | `YYYY-MM-DDTHH:MM:SSZ` | current time | Time used for the expiration check. |
 
 :::note
-`sc experiment run` authorizes the manifest and records the decision. It does not start load generators or modify a service. The A/B runner lives in the `systemcircuit-experiments` crate. See [Experiments](/SystemCircuit/learn/experiments/).
+`sc experiment run` only authorizes the manifest. It does not start load generators, modify a service, or measure anything; `status: "authorized_dry_run"` says so even though `evidence_class` is `EXPERIMENTAL`. The A/B runner lives in the `systemcircuit-experiments` crate. See [Experiments](/SystemCircuit/learn/experiments/).
 :::
 
 ```bash

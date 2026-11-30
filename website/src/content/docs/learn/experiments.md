@@ -13,7 +13,7 @@ A critical path is observational and a simulation is a prediction. To show that 
 Only results produced this way are labelled `EXPERIMENTAL`.
 
 :::caution[What the CLI does today]
-In `v0.1.0-alpha.0`, `sc experiment plan` and `sc experiment run` check a manifest against the policy. They do not start services, generate load, or measure anything. `sc experiment run` exits nonzero if the manifest is denied and prints the authorized manifest summary if it is allowed. The parity gate, interleaved scheduling, and bootstrap decision are a Rust library API in the `systemcircuit-experiments` crate (`run_interleaved_experiment`), which you call from your own benchmark harness. Note that the `sc experiment run` output is labelled `EXPERIMENTAL` even though it only authorized the manifest.
+In `v0.1.0-alpha.0`, `sc experiment plan` and `sc experiment run` check a manifest against the policy. They do not start services, generate load, or measure anything. `sc experiment run` is a dry run: it checks policy, approval, and expiry, then exits. It exits nonzero if the manifest is denied, and prints an authorization summary with `"status": "authorized_dry_run"` if it is allowed. The parity gate, interleaved scheduling, and bootstrap decision are a Rust library API in the `systemcircuit-experiments` crate (`run_interleaved_experiment`), which you call from your own benchmark harness. The `sc experiment run` output keeps `evidence_class: EXPERIMENTAL`; the `status` field is what tells you that nothing was executed.
 :::
 
 ## The stages
@@ -77,7 +77,17 @@ sc experiment plan examples/quickstart-cli/experiment-manifest.json --now-utc 20
 {"action":"ab_benchmark_compare","approved":true,"authorized":true,"checked_at_utc":"2026-11-29T00:00:00Z","denial_reason":null,"environment":"local","experiment_id":"exp-quickstart-order-ab","expires_at_utc":"2026-12-31T00:00:00Z","manifest_hash":"1a3d6af5...","policy":{"allowed_environments":["local","ci","staging-isolated"],"max_allowed_duration_secs":3600,"min_repeats":5,"require_parity_gate":true},"schema_version":"1.0.0","target":"synthetic-order-rust"}
 ```
 
-`--now-utc` is optional and defaults to the current time. `plan` always exits 0 and reports `authorized` and `denial_reason`. `run` fails closed: the same manifest with `"environment": "production"` exits 1 with:
+`--now-utc` is optional and defaults to the current time. `plan` always exits 0 and reports `authorized` and `denial_reason`. `run` authorizes the same manifest without executing it:
+
+```bash
+sc experiment run examples/quickstart-cli/experiment-manifest.json --now-utc 2026-11-29T00:00:00Z
+```
+
+```json
+{"action":"ab_benchmark_compare","authorized":true,"checked_at_utc":"2026-11-29T00:00:00Z","environment":"local","evidence_class":"EXPERIMENTAL","experiment_id":"exp-quickstart-order-ab","manifest_hash":"1a3d6af5...","schema_version":"1.0.0","status":"authorized_dry_run","target":"synthetic-order-rust"}
+```
+
+`run` fails closed: the same manifest with `"environment": "production"` exits 1 with:
 
 ```text
 error: permission denied: experiments targeting production are denied by default

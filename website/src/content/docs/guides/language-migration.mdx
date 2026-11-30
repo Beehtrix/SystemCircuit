@@ -127,11 +127,11 @@ You need:
 
 7. **Check that nothing is left over.**
 
-   Before you look at latency, confirm that `unmatched_baseline_operations` and `unmatched_candidate_operations` are empty and that `warnings` has no `UNMATCHED_*` or `CANDIDATE_ERROR_RATE_INCREASED` entries. An unmatched hot path or an extra error means the rewrite does not behave like the original yet. For the sample traces all five operations are `matched` and there are no warnings.
+   Before you look at latency, confirm that `unmatched_baseline_operations` and `unmatched_candidate_operations` are empty and that `warnings` has no `UNMATCHED_*` or `CANDIDATE_ERROR_RATE_INCREASED` entries. An unmatched hot path or an extra error means the rewrite does not behave like the original yet. For the sample traces all five operations are `matched`, and the only warning is `INFERRED_SIBLING_ORDER`: the traces have no span links, so the order of sibling spans was inferred from their timestamps. It does not indicate a mismatch.
 
 8. **Read the latency result and share it.**
 
-   For the sample, end-to-end p50 drops from 25.6 ms (C#) to 21.1 ms (Rust), and the bottleneck in both is `order.inventory`. See [Compare two releases](/SystemCircuit/guides/compare-releases/) for how to read every field. Then produce a report reviewers can open offline:
+   For the sample, end-to-end p50 drops from 25.6 ms (C#) to 21.1 ms (Rust), and the bottleneck in both is `order.inventory`, which waits for `order.validate` and is followed by the root span's own time. See [Compare two releases](/SystemCircuit/guides/compare-releases/) for how to read every field. Then produce a report reviewers can open offline:
 
    ```bash
    sc view --run migrate-baseline --compare ./migration-diff.json --out ./migration-report.html
@@ -139,7 +139,7 @@ You need:
 
 9. **Confirm with a controlled experiment.**
 
-   A comparison of recorded traces is observational. Before you cut over, run a parity-gated A/B experiment in an isolated environment with `sc experiment plan <manifest>` and `sc experiment run <manifest>`. The default policy allows only the `local`, `ci`, and `staging-isolated` environments, requires a behavioral parity check, and needs at least 5 repeats per arm. See [Experiments](/SystemCircuit/learn/experiments/).
+   A comparison of recorded traces is observational. Before you cut over, run a parity-gated A/B experiment in an isolated environment. `sc experiment plan <manifest>` and `sc experiment run <manifest>` check and authorize the manifest (`run` is a dry run that reports `"status": "authorized_dry_run"`); the A/B runner itself is the `systemcircuit-experiments` library, which you call from your benchmark harness. The default policy allows only the `local`, `ci`, and `staging-isolated` environments, requires a behavioral parity check, and needs at least 5 repeats per arm. See [Experiments](/SystemCircuit/learn/experiments/).
 
 </Steps>
 

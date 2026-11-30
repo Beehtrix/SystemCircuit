@@ -57,7 +57,7 @@ flowchart LR
     V["Vendor Export JSON<br/>(Datadog / Elastic / Grafana /<br/>New Relic / Kusto / Splunk / Chronicle)"]
     SC["sc import --format <vendor><br/>Deterministic DAG + Critical Path"]
     UI["SystemCircuit Explorer UI<br/>(DAG + Slack + Warnings)"]
-    LINK["ExternalLogLink Deep-Link<br/>(Safe https:// jump back to raw vendor logs)"]
+    LINK["External Log Deep-Link (UI)<br/>(Safe https:// jump back to raw vendor logs)"]
 
     V --> SC --> UI --> LINK
 ```
@@ -209,6 +209,6 @@ flowchart TD
 ### Deployment References in This Repo
 - **OTel Collector Gateway Config (100k RPS untested design target)**: [`deploy/otel-collector/multi-vendor-100k-rps.yaml`](../deploy/otel-collector/multi-vendor-100k-rps.yaml)
 - **Kubernetes Helm Chart & Templates**: [`deploy/helm/systemcircuit/`](../deploy/helm/systemcircuit/) (`values.yaml` + `templates/`, fail-closed non-loopback auth enforced)
-- **Container Image**: [`Dockerfile`](../Dockerfile) (`ARG CARGO_FEATURES="cloud-storage,oidc,nats"`)
+- **Container Image**: [`Dockerfile`](../Dockerfile) (`ARG CARGO_FEATURES="cloud-storage,oidc,event-buses"`)
 - **Full SPI, Feature & CLI Configuration Guide**: [PLUGINS-AND-CLOUD-SCALE.md](PLUGINS-AND-CLOUD-SCALE.md)
 - **Multi-Tenant Security & Rate-Limiting Checklist**: [SECURITY-AND-LIMITS.md](SECURITY-AND-LIMITS.md)

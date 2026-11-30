@@ -60,25 +60,33 @@ The examples use [`fixtures/migration/traces/csharp-order-gold.otlp.json`](https
    ```json
    {
      "manifest_artifacts": {
-       "analysis/9575f068b38234b07c60574fd7144489.attribution.json": "07795c72…",
-       "analysis/9575f068b38234b07c60574fd7144489.path.json": "687d0dc2…",
+       "analysis/9575f068b38234b07c60574fd7144489.attribution.json": "298d2060…",
+       "analysis/9575f068b38234b07c60574fd7144489.path.json": "05dfade5…",
        "graphs/9575f068b38234b07c60574fd7144489.json": "73a6d1bb…",
-       "traces/input.json": "2d8b5859…"
+       "traces/normalized.json": "4e1cdd6e…"
      },
      "run_id": "order-csharp-baseline",
      "schema_version": "1.0.0",
      "source_revision": "csharp-v1",
      "trace_ids": ["9575f068b38234b07c60574fd7144489"],
-     "warnings": [],
+     "warnings": [
+       {
+         "code": "INFERRED_SIBLING_ORDER",
+         "message": "Inferred 2 sibling ordering(s) from timestamps (no explicit blocking edges between sibling spans)",
+         "node_ids": []
+       }
+     ],
      "workload_id": "synthetic-order-v1"
    }
    ```
 
-   `trace_ids` lists every trace found in the file. The digests (shortened here) are SHA-256 hashes that `sc` checks every time it reads the run.
+   `trace_ids` lists every trace found in the file. The digests (shortened here) are SHA-256 hashes that `sc` checks every time it reads an artifact from the run. `traces/normalized.json` is the normalized, redacted trace; the original file is not stored.
+
+   This trace has only parent/child spans and no span links, so SystemCircuit inferred the order of some sibling spans from their timestamps. `INFERRED_SIBLING_ORDER` tells you that, and caps the critical path's confidence at `high`.
 
 3. **Check the warnings.**
 
-   An empty `warnings` array means the trace was complete and consistent. Warnings do not stop the import; they tell you where the data is weaker. Each warning has a `code`, a `message`, and the affected `node_ids`. Codes you may see on import include:
+   An empty `warnings` array means the trace was complete and consistent, with no inferred ordering. Warnings do not stop the import; they tell you where the data is weaker. Each warning has a `code`, a `message`, and the affected `node_ids`. Codes you may see on import include:
 
    | Code | Meaning |
    | --- | --- |
@@ -86,6 +94,8 @@ The examples use [`fixtures/migration/traces/csharp-order-gold.otlp.json`](https
    | `DUPLICATE_SPAN_ID` | The same span ID appears more than once. Duplicates are removed. |
    | `CLOCK_SKEW_DETECTED` | A child span starts before its parent or ends after it. |
    | `UNKNOWN_TIME_GAP` | A wait of more than 1 ms between dependent spans, or inside a span of unknown kind or status, that no span explains. |
+   | `INFERRED_SIBLING_ORDER` | Sibling ordering was inferred from timestamps, because no span links record it. |
+   | `CAUSALITY_CONFLICT` | A span link declares a wait that the timestamps contradict, so it was ignored. |
 
 4. **Read the critical path.**
 
@@ -97,25 +107,26 @@ The examples use [`fixtures/migration/traces/csharp-order-gold.otlp.json`](https
 
    ```json
    {
-     "critical_path_node_ids": ["8e6cd85c6869a4f1"],
-     "critical_path_duration_ns": 24174100,
+     "critical_path_node_ids": ["1a83cf5d5f4cf496", "8e6cd85c6869a4f1", "8809a52b41f5df7c", "f846d44f215118b5"],
+     "critical_path_duration_ns": 25618600,
      "observed_wall_duration_ns": 25618600,
-     "unexplained_gap_ns": 1444500,
-     "completeness": "complete"
+     "unexplained_gap_ns": 0,
+     "completeness": "complete",
+     "outcome_node_id": "f846d44f215118b5"
    }
    ```
 
    `node_timings` gives each node's duration and slack. Slack is how much a node could grow before it delays the request:
 
-   | Node | Operation | Duration (ns) | Slack (ns) | On critical path |
-   | --- | --- | ---: | ---: | --- |
-   | `8e6cd85c6869a4f1` | `order.inventory` | 24,174,100 | 0 | yes |
-   | `be18f16b52b69bed` | `order.payment` | 23,366,900 | 807,200 | no |
-   | `8809a52b41f5df7c` | `order.persist` | 19,700 | 24,154,400 | no |
-   | `1a83cf5d5f4cf496` | `order.validate` | 3,300 | 24,170,800 | no |
-   | `f846d44f215118b5` | `order.create` | 25,618,600 | 22,752,600 | no |
+   | Node | Operation | Duration (ns) | Exclusive (ns) | Slack (ns) | On critical path |
+   | --- | --- | ---: | ---: | ---: | --- |
+   | `1a83cf5d5f4cf496` | `order.validate` | 3,300 | 3,300 | 0 | yes |
+   | `8e6cd85c6869a4f1` | `order.inventory` | 24,174,100 | 24,174,100 | 0 | yes |
+   | `be18f16b52b69bed` | `order.payment` | 23,366,900 | 23,366,900 | 807,200 | no |
+   | `8809a52b41f5df7c` | `order.persist` | 19,700 | 19,700 | 0 | yes |
+   | `f846d44f215118b5` | `order.create` | 25,618,600 | 1,421,500 | 0 | yes |
 
-   The inventory check runs in parallel with payment and is 0.8 ms slower, so it is the bottleneck. `order.create` is the parent span; parent-child containment is not a blocking dependency, so the parent itself is not on the path. To learn how the path is computed, read [Critical path and slack](/SystemCircuit/learn/critical-path/).
+   `order.create` is the root span, so the path ends when it finishes (`outcome_node_id`). Validation finishes before inventory and payment start, so both wait for it. The inventory check runs in parallel with payment and is 0.8 ms slower, so it is the bottleneck. Persisting starts after both finish, so it waits for inventory. The root's own exclusive time, the part not covered by any child, closes the path, which therefore accounts for the whole 25.6 ms request. To learn how the path is computed, read [Critical path and slack](/SystemCircuit/learn/critical-path/).
 
    If the file holds more than one trace, `sc graph` shows the first trace ID in sorted order. Pass `--trace <trace_id>` to pick another one.
 
@@ -139,7 +150,7 @@ By default `sc` writes runs to `.systemcircuit/runs` in the current directory. A
   - order-csharp-baseline/
     - manifest.json SHA-256 digest of every artifact
     - traces/
-      - input.json the original file, after redaction
+      - normalized.json the normalized, redacted trace and the input's SHA-256
     - graphs/
       - 9575f068b38234b07c60574fd7144489.json GraphSnapshot
     - analysis/
@@ -148,10 +159,10 @@ By default `sc` writes runs to `.systemcircuit/runs` in the current directory. A
 
 </FileTree>
 
-Do not edit these files. If any byte changes, every later read fails with an integrity error.
+Do not edit these files. If any byte changes, every later read of that file fails with an integrity error. A run imported from a pre-built `GraphSnapshot` has no `traces/` folder.
 
 <Aside type="note">
-Before anything is stored, `sc import` removes attributes whose keys contain `authorization`, `cookie`, `password`, `token`, `secret`, `connection_string`, `user_id`, `body`, or `payload`, and keeps only an allowlist of attributes. Size limits apply too: 10 MiB per file, 1,000 traces, 10,000 spans per trace, and 50,000 spans in total. See [Security](/SystemCircuit/operate/security/).
+The raw input file is never stored. Before anything is stored, `sc import` removes attributes whose keys contain `authorization`, `cookie`, `password`, `token`, `secret`, `connection_string`, `user_id`, `body`, or `payload`, and keeps only an allowlist of attributes. Size limits apply too: 10 MiB per file, 1,000 traces, 10,000 spans per trace, and 50,000 spans in total. See [Security](/SystemCircuit/operate/security/).
 </Aside>
 
 ## Expected result

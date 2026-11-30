@@ -41,7 +41,7 @@ Not unless you configure it to. The default build has no network client code at 
 
 ## What is stored, and is it redacted?
 
-Each run stores the original input file, the graphs, and the analysis results, plus a SHA-256 manifest. Graphs keep only allowlisted attributes and drop keys containing tokens such as `password`, `token`, `secret`, `cookie`, `authorization`, `user_id`, `body`, and `payload`. The original input file is kept unchanged so results can be reproduced, so protect the run store as you would raw telemetry. Details are in [Security](/SystemCircuit/operate/security/).
+Each run stores the normalized trace (`traces/normalized.json`), the graphs, and the analysis results, plus a SHA-256 manifest. The raw input file is not stored; the normalized trace records `input_sha256`, the SHA-256 of the exact bytes you submitted, so you can still show which file a run came from. Everything stored keeps only allowlisted attributes and drops keys containing tokens such as `password`, `token`, `secret`, `cookie`, `authorization`, `user_id`, `body`, and `payload`. Span names and timings remain, so still restrict access to the run store. Details are in [Security](/SystemCircuit/operate/security/).
 
 ## Does it run on Windows?
 

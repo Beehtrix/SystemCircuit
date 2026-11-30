@@ -61,7 +61,7 @@
 
 Status legend per `CLOUD-BUILD-PROMPT.md`:
 - **tested-against-emulator**: Exercised by automated tests against a real local server or emulator (e.g., local Axum JWKS server, local Axum mock HTTP server, local filesystem / in-memory `object_store`).
-- **unit-tested-only**: Implemented behind opt-in Cargo features and verified by unit/mock tests locally; live container emulator tests (`SC_IT_*`) are implemented and wired into CI (`.github/workflows/ci.yml`), not yet executed locally.
+- **unit-tested-only**: Implemented behind opt-in Cargo features and verified by unit/mock tests locally. (Rows marked *emulator-verified* below were later run against local container emulators; see Section 0.)
 - **implemented**: Authored and verified by static/CI gates (e.g., Helm templates wired into CI `helm-lint`, workflows, OpenAPI/docs).
 - **not done**: Deferred with rationale (see Section 4).
 
@@ -73,23 +73,23 @@ Status legend per `CLOUD-BUILD-PROMPT.md`:
 | **1** | Hard tenant-partitioned runs, manifests, graphs, evidence, jobs & idempotency keys | **tested-against-emulator** (in-process Axum router) | `auth_and_tenancy::cross_tenant_isolation_blocks_reads_manifests_graphs_and_evidence`, `auth_and_tenancy::cross_tenant_isolation_blocks_jobs_and_scopes_idempotency_keys` |
 | **2** | `object_store` adapter (`ArtifactStore` + `MetadataIndex`, SHA-256 verify, Tokio-safe) | **tested-against-emulator** (`InMemory` & `LocalFileSystem` `object_store`) | `cloud_object_store::object_store_in_memory_without_prefix`, `cloud_object_store::object_store_in_memory_with_prefix`, `cloud_object_store::object_store_local_filesystem_with_prefix`, `cloud_object_store::object_store_callable_from_inside_tokio_runtime_without_panicking` |
 | **2** | URI validation, no credentials in URI query strings, missing-feature errors | **unit-tested-only** | `cloud_spi::storage_backend_config_from_uri_parses_supported_schemes`, `cloud_spi::storage_backend_config_from_uri_rejects_credential_query_params`, `cloud_spi::open_cloud_store_reports_missing_feature_when_disabled`, `cli_e2e::serve_cloud_store_uri_validation_and_feature_gate` |
-| **2** | AWS S3 / S3-compatible (MinIO/R2/Ceph) (`cloud-aws`) | **unit-tested-only** (CI `SC_IT_MINIO=1` wired) | `cloud_object_store_it::it_minio_round_trip` (env-gated) |
-| **2** | Azure Blob Storage (`cloud-azure`) | **unit-tested-only** (CI `SC_IT_AZURITE=1` wired) | `cloud_object_store_it::it_azurite_round_trip` (env-gated) |
-| **2** | Google Cloud Storage (`cloud-gcp`) | **unit-tested-only** (CI `SC_IT_GCS=1` wired) | `cloud_object_store_it::it_gcs_round_trip` (env-gated) |
+| **2** | AWS S3 / S3-compatible (R2/Ceph/MinIO-compatible endpoints) (`cloud-aws`) | **emulator-verified** against LocalStack S3 (the `SC_IT_MINIO*` env vars point at LocalStack; MinIO images could no longer be pulled) | `cloud_object_store_it::it_minio_round_trip` (env-gated) |
+| **2** | Azure Blob Storage (`cloud-azure`) | **emulator-verified** against Azurite (`SC_IT_AZURITE=1`) | `cloud_object_store_it::it_azurite_round_trip` (env-gated) |
+| **2** | Google Cloud Storage (`cloud-gcp`) | **emulator-verified** against `tustvold/fake-gcs-server` (`SC_IT_GCS=1`) | `cloud_object_store_it::it_gcs_round_trip` (env-gated) |
 | **2** | `sc serve --store <URI-or-PATH>` | **unit-tested-only** | `cli_e2e::serve_cloud_store_uri_validation_and_feature_gate` |
 | **2** | `--store <URI>` on `sc import` / `sc graph` / `sc compare` | **not done** (deferred follow-up) | See Section 4 |
 | **3** | `EventPublisher` SPI + all 4 lifecycle CloudEvents (`urn:systemcircuit:server`) | **tested-against-emulator** (in-memory publisher + Axum router) | `event_buses::in_memory_publisher_emits_all_four_lifecycle_cloudevents`, `event_buses::disabled_broker_features_return_clear_unsupported_errors` |
 | **3** | Persistent `ImportJob` records surviving server restarts | **tested-against-emulator** (filesystem-backed restart test) | `event_buses::persisted_import_job_survives_server_restart` |
 | **3** | Azure Event Grid HTTPS CloudEvents push (`eventgrid`) | **tested-against-emulator** (local Axum mock HTTP server) | `event_buses::eventgrid_publisher_posts_cloudevent_with_sas_key_to_mock_http_server` |
 | **3** | `sc worker --from` push-only Event Grid guard & `memory://` handling | **unit-tested-only** | `event_buses::worker_memory_and_eventgrid_push_only_behavior`, `cli_e2e::worker_eventgrid_push_only_and_serve_events_validation` |
-| **3** | NATS publisher & `sc worker` consumer (`nats`) | **unit-tested-only** (CI `SC_IT_NATS=1` wired) | `event_buses_it::it_nats_publish_and_worker_consume` (env-gated) |
-| **3** | Kafka / Redpanda publisher & `sc worker` consumer (`kafka`, pure-Rust `rskafka`) | **unit-tested-only** (CI `SC_IT_KAFKA=1` wired) | `event_buses_it::it_kafka_publish_and_worker_consume` (env-gated) |
-| **3** | Azure Event Hubs Kafka-protocol publisher & consumer (`eventhubs`) | **unit-tested-only** (env-gated `SC_IT_EVENTHUBS=1`) | `event_buses_it::it_eventhubs_publish_and_worker_consume` (env-gated) |
-| **3** | AWS SQS publisher & `sc worker` consumer (`sqs`) | **unit-tested-only** (CI `SC_IT_SQS=1` wired) | `event_buses_it::it_sqs_publish_and_worker_consume` (env-gated) |
-| **3** | GCP Pub/Sub REST publisher & `sc worker` consumer (`pubsub`) | **unit-tested-only** (CI `SC_IT_PUBSUB=1` wired) | `event_buses_it::it_pubsub_publish_and_worker_consume` (env-gated) |
+| **3** | NATS publisher & `sc worker` consumer (`nats`) | **emulator-verified** against NATS JetStream (`SC_IT_NATS=1`) | `event_buses_it::it_nats_jetstream_worker_scenario` (env-gated) |
+| **3** | Kafka / Redpanda publisher & `sc worker` consumer (`kafka`, pure-Rust `rskafka`) | **emulator-verified** against Redpanda (`SC_IT_KAFKA=1`) | `event_buses_it::it_kafka_worker_scenario` (env-gated) |
+| **3** | Azure Event Hubs Kafka-protocol publisher & consumer (`eventhubs`) | **partially emulator-verified**: code path passes against Redpanda over plaintext; TLS + SASL/PLAIN to real Event Hubs untested | `event_buses_it::it_eventhubs_worker_scenario` (env-gated) |
+| **3** | AWS SQS publisher & `sc worker` consumer (`sqs`) | **emulator-verified** against LocalStack (`SC_IT_SQS=1`) | `event_buses_it::it_sqs_worker_scenario` (env-gated) |
+| **3** | GCP Pub/Sub REST publisher & `sc worker` consumer (`pubsub`) | **emulator-verified** against the Pub/Sub emulator (`SC_IT_PUBSUB=1`) | `event_buses_it::it_pubsub_worker_scenario` (env-gated) |
 | **4** | OIDC / JWT (`oidc`): discovery, JWKS TTL cache, refresh-on-unknown-`kid`, RS256/ES256 only, `iss`/`aud`/`exp`/`nbf`, tenant/scope claims | **tested-against-emulator** (local Axum OIDC discovery + JWKS server with live key rotation) | `oidc_auth::oidc_jwt_auth_covers_all_validation_and_rotation_cases` |
 | **5** | Helm chart `deploy/helm/systemcircuit/templates/` + fail-closed `allowNonLoopback` + worker Deployment | **implemented** (CI `helm-lint` matrix + negative assertion) | `.github/workflows/ci.yml` (`helm-lint` job; `helm` not installed locally) |
-| **5** | `Dockerfile` `ARG CARGO_FEATURES="cloud-storage,oidc,nats"` (excludes `kafka`), non-root, safe default `CMD` | **implemented** | `Dockerfile` |
+| **5** | `Dockerfile` `ARG CARGO_FEATURES="cloud-storage,oidc,event-buses"` (`event-buses` includes `kafka`/`eventhubs` via pure-Rust `rskafka`, plus `nats`, `eventgrid`, `sqs`, `pubsub`), non-root, loopback default `CMD` | **implemented** | `Dockerfile` |
 | **6** | CI (`rust-all-features`, `cloud-integration`, `helm-lint`) & Release (`sc-linux-x86_64-cloud`) | **implemented** | `.github/workflows/ci.yml`, `.github/workflows/release.yml` |
 | **6** | OpenAPI v1 (`securitySchemes`, `401`/`429`, `/v1/health` `security: []`) & Docs honesty pass | **implemented** | `schemas/openapi.v1.yaml`, `README.md`, `docs/*.md`, `STATUS.md` |
 
@@ -151,10 +151,10 @@ systemcircuit-cli v0.1.0-alpha.0
 
 1. **Pure-Rust `rskafka` instead of native `rdkafka` (`librdkafka`)**:
    - Chosen to avoid native C/C++ build dependencies (`librdkafka-dev`, `cmake`, `pkg-config`) and keep the entire workspace `#![forbid(unsafe_code)]` and portable across Windows, macOS, and Linux.
-   - `kafka` and `eventhubs` remain opt-in features excluded from the default build, `Dockerfile` default `CARGO_FEATURES`, and all default release artifacts.
-2. **Local Docker emulators and `helm` / `kind` not executed on this Windows workstation**:
-   - Docker Desktop, `helm`, and `kind` were not available/running on the build host.
-   - All 7 container emulators (MinIO, Azurite, fake-gcs-server, NATS, Redpanda, LocalStack, GCP Pub/Sub emulator) are wired into `.github/workflows/ci.yml` (`cloud-integration` job), and `helm lint` + 4 provider `helm template` renders + the fail-closed negative assertion are wired into the `helm-lint` job.
+   - `kafka` and `eventhubs` remain opt-in features excluded from the default `cargo build`, but they are included (via `event-buses`) in the `Dockerfile` default `CARGO_FEATURES` and in the `-cloud` release artifact (`cloud-storage,oidc,event-buses` in `.github/workflows/release.yml`). The other release artifacts use the default offline feature set.
+2. **`helm` / `kind` not executed locally** (the container emulators were later run locally; see Section 0):
+   - `helm` and `kind` were not available on the build host.
+   - The container emulators (LocalStack for S3 and SQS, Azurite, `tustvold/fake-gcs-server`, NATS JetStream, Redpanda, GCP Pub/Sub emulator) are wired into `.github/workflows/ci.yml` (`cloud-integration` job), and `helm lint` + 4 provider `helm template` renders + the fail-closed negative assertion are wired into the `helm-lint` job.
    - Event Hubs emulator has an env-gated integration test (`SC_IT_EVENTHUBS=1`), though it is not included in the GitHub Actions `services:` matrix because the Microsoft Event Hubs emulator requires a sidecar Azurite + EULA config.
 3. **`--store <URI>` on `sc import` / `sc graph` / `sc compare` deferred**:
    - `sc serve --store <URI-or-PATH>` and `sc worker --store <URI-or-PATH>` both accept bare local paths and cloud URIs (`file://`, `s3://`, `azblob://`, `gcs://`).

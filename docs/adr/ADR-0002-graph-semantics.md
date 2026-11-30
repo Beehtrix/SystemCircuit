@@ -37,3 +37,16 @@ Distributed traces (OpenTelemetry spans) represent hierarchical parent-child con
 - Eliminates double-counting of nested spans and false critical-path attribution on non-blocking async work.
 - Deterministic, integer-only DAG computation guarantees reproducible critical-path and counterfactual oracle results across platforms.
 - Requires explicit wait/join edge modeling (or conservative `incomplete_unknown_gap` reporting when join semantics are absent).
+
+## Status update (2026-11-30)
+
+The original decision stands: `parent_of` alone is not a happens-before edge, and explicit `follows_from`, `awaits`, and `resource_dependency` edges remain the recorded blocking dependencies. Two refinements change how the critical path treats plain parent/child traces and contradictory edges.
+
+1. **Timestamp-derived dependencies.** The critical-path analysis (`crates/analysis/src/critical_path.rs`) now derives two kinds of blocking dependency from `parent_of` edges and span timestamps. They are not stored in the `GraphSnapshot`; they exist only inside the analysis.
+   - *Containment completion*: a child that starts and ends inside its parent's interval must finish before the parent can finish (child -> parent). A child that outlives its parent is treated as detached (fire-and-forget) and gets no edge.
+   - *Sibling sequencing*: under the same parent, a child that starts after a sibling ended is treated as waiting for it (sibling -> child), using the minimal edge set. Because the order is inferred from timing, the result carries the `INFERRED_SIBLING_ORDER` warning and confidence is capped at `high`.
+   - Clock tolerance is 0 for `monotonic_local` clocks and 1 ms otherwise.
+   - Consequence: a plain OpenTelemetry trace (parent/child only) gets a complete critical path, and the Consequences entry "Requires explicit wait/join edge modeling" no longer applies to waits that timing can show. For `fixtures/synthetic/otlp/plain_parent_child.otlp.json` (100 ms root; `db.query` 10-80 ms; `cache.get` 10-30 ms) the critical path is 100 ms: `db.query` (70 ms) plus the root's exclusive time (30 ms), with 50 ms of slack on `cache.get`. `fixtures/synthetic/nested.json` now yields 100 ms (previously 70 ms). Span links, optionally typed with `systemcircuit.edge.kind`, still add explicit edges and are still needed for waits that timing cannot show.
+2. **Implicit outcome.** When a trace has a parent/child hierarchy with exactly one root and no outcome is requested, the analysis is scoped to that root, which is the request's latency. `PathResult.outcome_node_id` is set to the root, and work that outlives the root is excluded.
+3. **Contradictory explicit edges.** An explicit blocking edge whose target starts before its source finishes (beyond the clock tolerance) is ignored and reported as `CAUSALITY_CONFLICT`; confidence is capped at `medium`. A critical path can no longer exceed the observed wall time through such an edge (`fixtures/synthetic/otlp/valid_order_trace.otlp.json`: previously 110 ms for a 100 ms request, now 100 ms). Declared cycles are still rejected with `cycle detected in execution graph`.
+4. **Counterfactuals stay fixed-DAG.** `sc simulate` and `POST /v1/simulations` build every dependency, explicit and derived, from the observed trace and change only node durations, so an override never adds or removes a dependency.

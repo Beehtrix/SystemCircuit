@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use systemcircuit_analysis::{critical_path, PathResult};
+use systemcircuit_analysis::{critical_path, critical_path_with_weight_overrides, PathResult};
 use systemcircuit_contracts::{
     checked_add_ns, sha256_hex, ArtifactHash, ClockQuality, CompletenessStatus, ConfidenceClass,
     ContractError, EvidenceClass, EvidenceRecord, GraphSnapshot, GraphWarning, SimulationRequest,
@@ -52,7 +52,9 @@ pub fn simulate(
 
     let baseline = critical_path(snapshot, outcome_ref)?;
     let (sim_snapshot, any_duration_decreased) = apply_overrides(snapshot, &override_map)?;
-    let simulated = critical_path(&sim_snapshot, outcome_ref)?;
+    // Fixed DAG: dependencies come from the observed snapshot; only the overridden weights change
+    // (the edited timestamps in `sim_snapshot` must not add or remove dependencies).
+    let simulated = critical_path_with_weight_overrides(snapshot, outcome_ref, &override_map)?;
 
     let baseline_cp = baseline.critical_path_duration_ns;
     let simulated_cp = simulated.critical_path_duration_ns;

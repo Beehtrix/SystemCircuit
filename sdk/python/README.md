@@ -6,10 +6,15 @@ Designed to complement existing OpenTelemetry instrumentation without replacing 
 
 ## Installation
 
+`systemcircuit-sdk` is **not yet published to PyPI**. Install it from a checkout of this repository by path:
+
 ```bash
-pip install systemcircuit-sdk
-# With OpenTelemetry API:
-pip install "systemcircuit-sdk[otel]"
+# From the repository root
+pip install ./sdk/python
+# With the optional OpenTelemetry API extra:
+pip install "./sdk/python[otel]"
+# Or editable, for SDK development:
+pip install -e "./sdk/python[otel]"
 ```
 
 ## Usage

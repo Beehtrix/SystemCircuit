@@ -4,30 +4,30 @@ SystemCircuit is a **cloud-agnostic, zero-AI, deterministic causal observability
 
 > **Honest verification status (`v0.1.0-alpha.0`)**:
 > - **Verified locally by automated tests**: OTLP + 7 vendor trace-export importers, local filesystem and in-memory stores, `object_store` adapter against in-memory and local-FS backends, persistent `ImportJob` records surviving server restarts, tenant-partitioned storage, `sc serve` fail-closed auth & non-loopback guards, SHA-256 hashed Bearer API-key auth (`--auth bearer`), OIDC/JWT RS256/ES256 auth (`--auth oidc`, tested against a local Axum JWKS server with key rotation), per-tenant token-bucket rate limiting (`429` + `Retry-After`), in-memory lifecycle CloudEvents, and Azure Event Grid HTTP push (tested against a local Axum mock HTTP server).
-> - **Implemented behind opt-in Cargo features; unit-tested locally, emulator integration tests wired in CI (`SC_IT_*`) — NOT yet executed locally against live emulators**: AWS S3 / S3-compatible (MinIO/R2/Ceph), Azure Blob (Azurite), GCS (`fake-gcs-server`), NATS, Kafka/Redpanda (`rskafka` pure-Rust), Azure Event Hubs (Kafka protocol via `rskafka`), AWS SQS (LocalStack), and GCP Pub/Sub.
+> - **Implemented behind opt-in Cargo features; verified against local emulators (`cloud_object_store_it`, `event_buses_it`, gated by `SC_IT_*`; see CLOUD-BUILD-REPORT section 0) but NOT against the real cloud services**: AWS S3 / S3-compatible (LocalStack S3), Azure Blob (Azurite), GCS (`tustvold/fake-gcs-server`), NATS JetStream, Kafka/Redpanda (`rskafka` pure-Rust), AWS SQS (LocalStack), and GCP Pub/Sub (emulator). Azure Event Hubs (Kafka protocol via `rskafka`) is exercised only over plaintext against Redpanda; its TLS + SASL/PLAIN path to real Event Hubs is untested.
 > - **Deployment & scale status**: `deploy/helm/systemcircuit/` contains complete Kubernetes templates with fail-closed rendering verified by CI (`helm-lint` job; not yet run locally on `kind`). `deploy/otel-collector/multi-vendor-100k-rps.yaml` is an **untested design target** — 100,000 RPS has not been load-tested.
 > - See [docs/dev/CLOUD-BUILD-REPORT.md](dev/CLOUD-BUILD-REPORT.md) for the full feature-to-test matrix, dependency license audit, and local emulator commands.
 
 ---
 
-## 1. The 6 Pluggable Service Provider Interfaces (SPIs)
+## 1. Pluggable Extension Points
 
-Every external integration boundary in SystemCircuit is isolated behind a narrow, deterministic contract so teams can swap storage, event buses, authentication, and vendor log links without modifying the core graph or critical-path engine.
+Every external integration boundary in SystemCircuit is isolated behind a narrow, deterministic contract so teams can swap storage, event buses, authentication, and vendor log links without modifying the core graph or critical-path engine. Rows 1–4 are Rust SPI traits (`TelemetryAdapter`, `ArtifactStore`/`MetadataIndex`, `EventPublisher`/`JobQueue`, `TenantAuthProvider`); rows 5–6 are concrete components, not pluggable traits.
 
-| # | SPI | Purpose | Providers & Verification Status |
+| # | Extension point | Purpose | Providers & Verification Status |
 |---|---|---|---|
 | 1 | `TelemetryAdapter` | Normalizes incoming telemetry into canonical `SpanRecord` / `GraphSnapshot` v1 with deterministic PII scrubbing and clock-quality tracking. | **Verified locally**: OTLP/HTTP Protobuf + Gzip (`/v1/traces`), OTLP/JSON, and JSON trace-export importers for Datadog, Elastic, Grafana Tempo, Chronicle, New Relic, Kusto, and Splunk. |
 | 2 | `ArtifactStore` & `MetadataIndex` | Content-addressed, SHA-256 verified persistence for raw run artifacts, `GraphSnapshot`s, and run manifests partitioned by tenant and safe `run_id`. | **Verified locally**: `local` (filesystem), `in_memory`, `object_store` in-memory/local-FS. **Opt-in Cargo features, verified against emulators** (`cloud_object_store_it`): `aws_s3` / `s3_compatible` (LocalStack S3), `azure_blob` (Azurite), `gcp_gcs` (fake-gcs-server, `tustvold/` fork). Not yet run against the real AWS / Azure / GCP services. |
 | 3 | `EventPublisher`, `JobQueue` & CloudEvents v1.0 | Publishes lifecycle CloudEvents v1.0, persists `ImportJob` records across restarts, and decouples ingestion via `sc worker`. | **Verified locally**: `in_memory`, persistent `ImportJob` store, `azure_event_grid` (local Axum mock HTTP server). **Opt-in Cargo features, verified against emulators** (`event_buses_it`: import, lifecycle-event skip, duplicate redelivery, no re-read after ack, separate events destination): `nats` (NATS JetStream), `kafka` (Redpanda), `aws_sqs` (LocalStack), `gcp_pubsub` (Pub/Sub emulator). `azure_event_hubs`: code path verified against Redpanda over plaintext; the TLS + SASL/PLAIN connection to real Azure Event Hubs is implemented but **not yet tested**. |
-| 4 | `TenantAuthProvider` & `RateLimiter` | Authenticates callers, resolves tenant isolation scopes, and enforces per-tenant RPS / burst quotas before payload decoding. | **Verified locally**: `none` (`LoopbackNoAuth`, local dev only), `bearer` (`BearerApiKeyAuth`, SHA-256 constant-time), `oidc` (`OidcJwtAuth`, RS256/ES256 JWKS discovery & rotation against local Axum JWKS server), and `TokenBucketRateLimiter`. |
-| 5 | `ExperimentRunner` | Policy-gated controlled experiment planner and executor with explicit blast-radius budgets, expiry timestamps, and deterministic rollback triggers. | **Verified locally**: Local dry-run / canary manifest runner (`crates/experiments`). |
-| 6 | `ExternalLogLink` | Correlates any SystemCircuit trace or critical-path span directly to raw logs in the team's existing observability/SIEM platform without duplicating log storage. | **Verified locally**: `datadog`, `elastic` (Kibana), `grafana`, `chronicle`, `newrelic`, `kusto` (ADX), `splunk` (`ui/src/logLinks.ts`). |
+| 4 | `TenantAuthProvider` trait + concrete `TokenBucketRateLimiter` | Authenticates callers, resolves tenant isolation scopes, and enforces per-tenant RPS / burst quotas before payload decoding. | **Verified locally**: `none` (`LoopbackNoAuth`, local dev only), `bearer` (`BearerApiKeyAuth`, SHA-256 constant-time), `oidc` (`OidcJwtAuth`, RS256/ES256 JWKS discovery & rotation against local Axum JWKS server), and `TokenBucketRateLimiter`. |
+| 5 | Experiment runner (concrete functions `authorize_manifest` / `run_interleaved_experiment` + `EnvironmentPolicy` in `crates/experiments`; not a trait) | Policy-gated controlled experiment planner and executor with explicit blast-radius budgets, expiry timestamps, and deterministic rollback triggers. | **Verified locally**: Local dry-run / canary manifest runner (`crates/experiments`). |
+| 6 | External log deep-links (UI feature in `ui/src/logLinks.ts`; not a Rust trait) | Correlates any SystemCircuit trace or critical-path span directly to raw logs in the team's existing observability/SIEM platform without duplicating log storage. | **Verified locally**: `datadog`, `elastic` (Kibana), `grafana`, `chronicle`, `newrelic`, `kusto` (ADX), `splunk` (`ui/src/logLinks.ts`). |
 
-### Security Invariants Across All SPIs
+### Security Invariants Across All Extension Points
 - **Path-traversal & ID hygiene**: All `tenant_id`, `run_id`, and `trace_id` values are validated against strict allowlists (`^[A-Za-z0-9._-]+$`) before touching storage paths or object keys.
 - **Loopback-first & fail-closed defaults**: `sc serve` binds `127.0.0.1:8090` by default. Passing `--allow-non-loopback` with `--auth none` **refuses to start** unless `--insecure-no-auth` is explicitly passed (which emits a loud warning).
 - **No credentials in URIs**: `StorageBackendConfig::from_uri` rejects credentials in URI query strings; cloud clients use standard environment/instance-identity chains (EKS IRSA, Azure Workload Identity, GKE Workload Identity, or env vars).
-- **Safe external deep-links**: `ExternalLogLink` strictly enforces `https:` or `http:` base URLs (rejecting `javascript:`, `data:`, `file:`, and embedded credentials) and encodes all trace/span IDs with `encodeURIComponent`, opening links with `target="_blank" rel="noopener noreferrer"`.
+- **Safe external deep-links**: the UI's log-link builder (`buildExternalLogUrl` / `sanitizeBaseUrl`) strictly enforces `https:` or `http:` base URLs (rejecting `javascript:`, `data:`, `file:`, and embedded credentials) and encodes all trace/span IDs with `encodeURIComponent`, opening links with `target="_blank" rel="noopener noreferrer"`.
 - **Epistemic transparency**: Sampling policy, graph completeness (`complete` vs. `partial`), clock quality, ties, and unexplained gaps are always preserved end-to-end and never hidden in CLI, API, or UI outputs.
 
 ---
@@ -175,14 +175,22 @@ Application Fleet (100,000 RPS target, OTLP gRPC/HTTP)
 ## 8. Quickstart Commands
 
 ```bash
-# Build the cloud-enabled container image (default CARGO_FEATURES="cloud-storage,oidc,nats", excludes kafka)
+# Build the cloud-enabled container image (default CARGO_FEATURES="cloud-storage,oidc,event-buses";
+# event-buses includes kafka/eventhubs via pure-Rust rskafka, plus nats, eventgrid, sqs, pubsub)
 docker build -t systemcircuit:cloud .
 
 # Build a minimal offline container image (zero cloud/network/TLS crates)
 docker build --build-arg CARGO_FEATURES="" -t systemcircuit:offline .
 
-# Run locally on loopback only (127.0.0.1:8090)
-docker run --rm -p 127.0.0.1:8090:8090 systemcircuit:cloud
+# Run locally, published on host loopback only. The image's default CMD binds 127.0.0.1 *inside*
+# the container, which is unreachable through -p, so override it: bind 0.0.0.0 inside the container
+# (non-loopback binds require real auth) and mount a keys file of SHA-256 API-key digests, e.g.
+# {"keys":[{"sha256":"<64-hex>","tenant_id":"acme","subject":"local","scopes":["runs:*"]}]}
+docker run --rm -p 127.0.0.1:8090:8090 \
+  -v "$PWD/keys.json:/etc/systemcircuit/api-keys/keys.json:ro" \
+  systemcircuit:cloud \
+  serve --bind 0.0.0.0:8090 --allow-non-loopback --auth bearer \
+    --api-keys-file /etc/systemcircuit/api-keys/keys.json --store /data/runs
 
 # Lint & render the Helm chart (example: AWS S3 + NATS + OIDC)
 helm lint deploy/helm/systemcircuit

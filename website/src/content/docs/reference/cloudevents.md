@@ -41,7 +41,7 @@ The definitions are in [`crates/server/src/events.rs`](https://github.com/Manish
 | --- | --- | --- |
 | `systemcircuitformat` | Adapter for `data`: `auto`, `otlp`, `datadog`, `elastic`, `grafana`, `newrelic`, `kusto`, `splunk`, `chronicle`. Must be non-empty if present. Default: `auto` on HTTP, the worker's `--format` on the worker. | not set |
 | `systemcircuitrunid` | Run ID to store the telemetry under. Must match `[A-Za-z0-9._-]+`. | The run the event is about |
-| `systemcircuittenantid` | Must match `[A-Za-z0-9._-]+`. On the worker, a value different from `--tenant` rejects the message. On `POST /v1/events/cloudevents` it is validated but ignored; the tenant comes from the credential. | The tenant the event belongs to |
+| `systemcircuittenantid` | Must match `[A-Za-z0-9._-]+`. Optional. If present, it must name the tenant the event is imported into: on the worker, a value different from `--tenant` rejects the message; on `POST /v1/events/cloudevents`, a value different from the authenticated tenant is rejected with `403 TENANT_MISMATCH`. The tenant always comes from the worker's `--tenant` or the request's credential, never from the event. | The tenant the event belongs to |
 
 ## Ingest handling
 
@@ -49,7 +49,7 @@ The definitions are in [`crates/server/src/events.rs`](https://github.com/Manish
 | --- | --- | --- |
 | Lifecycle type (`run.imported`, `import.failed`, `comparison.completed`, `simulation.completed`) | Rejected: `400 LIFECYCLE_EVENT_NOT_INGESTIBLE` | Acknowledged and skipped; counted in `messages_skipped` |
 | Valid envelope, other type | Accepted as an import job (`202`) | Imported |
-| `systemcircuittenantid` names another tenant | Ignored | Rejected; `import.failed` published, message acknowledged |
+| `systemcircuittenantid` names another tenant | Rejected: `403 TENANT_MISMATCH` | Rejected; `import.failed` published, message acknowledged |
 | Invalid envelope (bad `specversion`, empty `id`) | `400 VALIDATION_ERROR` | Treated as a raw telemetry payload, not as an envelope |
 | Message that is not a CloudEvent at all | Plain-text `400` or `422` from the JSON parser | Whole message body imported as telemetry |
 

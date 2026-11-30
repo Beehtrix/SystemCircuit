@@ -9,13 +9,17 @@ The critical path is the longest chain of blocking work through a request. Its l
 
 ## How the critical path is computed
 
-SystemCircuit keeps only the blocking edges (`follows_from`, `awaits`, `resource_dependency`), weights each node by its **exclusive time**, and runs two passes over the graph in topological order:
+SystemCircuit keeps only the blocking dependencies, weights each node by its **exclusive time**, and runs two passes over the graph in topological order. Blocking dependencies are the explicit `follows_from`, `awaits`, and `resource_dependency` edges, plus the containment-completion and sibling-sequencing dependencies derived from parent/child spans and their timestamps (see [Where blocking edges come from](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from)). Explicit edges that contradict their own timestamps are ignored with a `CAUSALITY_CONFLICT` warning.
 
 1. **Forward pass.** For each node, the earliest start (ES) is the latest earliest finish of its blocking predecessors, or 0 if it has none. Earliest finish is EF = ES + exclusive time. The largest EF is the critical-path length.
 2. **Backward pass.** Starting from the critical-path length, each node's latest finish (LF) is the smallest latest start of its successors. Latest start is LS = LF - exclusive time.
 3. **Slack** is LF - EF: how much later a node could finish without delaying the end of the request.
 
-Nodes with zero slack are on the critical path. The algorithm runs in O(V + E) time with checked integer nanosecond arithmetic, so the result is exact and the same on every machine.
+Nodes with zero slack are on the critical path.
+
+When the trace has a parent/child hierarchy with exactly one root span and no outcome is requested, the analysis is scoped to that root: the critical path measures the request's own latency, ending when the root span finishes. `outcome_node_id` in the result is set to the root's node ID, and work that outlives the root is excluded.
+
+The algorithm runs in O(V + E) time with checked integer nanosecond arithmetic, so the result is exact and the same on every machine.
 
 ## Worked example
 
@@ -97,15 +101,27 @@ When `is_lower_bound_only` is `true`, read the critical-path length as "at least
 
 ### Plain span trees
 
-If a trace has only parent-child spans and no span links, there are no blocking edges between spans. Each node is then its own chain, and the critical path is the single node with the most exclusive time. The remaining time appears in `unexplained_gap_ns`.
+A trace with only parent/child spans and no span links still gets a complete critical path. Each contained child blocks its parent's completion, and a child that starts after a sibling has ended waits for that sibling. The parent's own exclusive time sits at the end of the chain.
 
-For example, the Rust trace in the quickstart reports a one-node critical path of 20.99 ms (the `order.inventory` span) against an observed wall time of 21.13 ms, with 0.13 ms unexplained. No warning is raised for it, because `UNKNOWN_TIME_GAP` only flags [specific gap patterns](/SystemCircuit/learn/concepts/#warnings) at import. Check `unexplained_gap_ns` and the evidence limitations, which always record the gap.
+For example, the fixture [`plain_parent_child.otlp.json`](https://github.com/Manish0Jha/SystemCircuit/blob/main/fixtures/synthetic/otlp/plain_parent_child.otlp.json) is a 100 ms `GET /checkout` root span with two overlapping children, `db.query` (10 to 80 ms) and `cache.get` (10 to 30 ms):
 
-To get a multi-step critical path from OTLP, record ordering with span links, as described in [Where blocking edges come from](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from).
+| Node | Exclusive | Slack | Critical |
+| :--- | ---: | ---: | :---: |
+| `db.query` | 70 ms | 0 | yes |
+| `cache.get` | 20 ms | 50 ms | no |
+| `GET /checkout` | 30 ms | 0 | yes |
+
+The critical path is 100 ms: `db.query` (70 ms) plus the root's own time (30 ms). `cache.get` finishes 50 ms before `db.query`, so it has 50 ms of slack, and `outcome_node_id` is the root span.
+
+When any sibling ordering was inferred from timestamps, the result carries an `INFERRED_SIBLING_ORDER` warning and confidence is capped at `high`. Ordering that timing cannot show, such as a wait between spans in different subtrees, still needs span links, as described in [Where blocking edges come from](/SystemCircuit/learn/concepts/#where-blocking-edges-come-from). Check `unexplained_gap_ns` and the evidence limitations for any time the chain does not cover.
 
 ### Fire-and-forget work
 
-`message` edges never block. A background task started with a `message` edge is analyzed as a separate chain. `sc graph` analyzes the whole trace, so if that background chain is longer than the request's own chain, it is the one reported as the critical path. Check `critical_path_node_ids` and `unexplained_gap_ns` before you act on a result from a trace with asynchronous work.
+`message` edges never block, and a child span that ends after its parent is treated as detached. When the trace has a single root span, `sc graph` scopes the critical path to that root, so background work that outlives the request is left out of the path. In a trace with several roots or no parent/child hierarchy, a longer background chain can still be the one reported, so check `outcome_node_id`, `critical_path_node_ids`, and `unexplained_gap_ns` before you act on a result from a trace with asynchronous work.
+
+### Contradictory edges
+
+If a span link or a pre-built graph declares a blocking edge whose target started before its source finished (beyond the clock tolerance), the timestamps contradict the edge. The analysis ignores it, raises `CAUSALITY_CONFLICT` with both node IDs, and caps confidence at `medium`. Without this rule such an edge could produce a critical path longer than the observed wall time. For example, the fixture `valid_order_trace.otlp.json` has a 100 ms request and a contradictory link; its critical path is 100 ms. A declared cycle is still rejected with `cycle detected in execution graph`.
 
 ## Pruning for display
 

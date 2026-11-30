@@ -4,7 +4,7 @@ This guide walks through a complete, reproducible, offline-safe SystemCircuit wo
 
 ## Prerequisites
 
-- Rust toolchain (`rust-version = 1.80` or newer) with `cargo`
+- Rust toolchain `1.89` or newer (the workspace `rust-version`; `1.94+` only if you enable the `sqs` feature) with `cargo`
 - .NET 10 SDK (`dotnet --version` -> `10.0.x`) for the C# synthetic Order API and .NET SDK
 
 Build the SystemCircuit CLI (`sc`):
@@ -56,7 +56,7 @@ sc import ./candidate-otlp.json `
 ```
 
 Each `sc import` command:
-- Enforces `IngestLimits` and strips sensitive/non-allowlisted attributes.
+- Enforces `IngestLimits` and redacts sensitive attribute keys in the stored artifacts.
 - Builds deterministic `GraphSnapshot` DAGs and computes SHA-256 digests in `manifest.json`.
 - Emits versioned JSON to `stdout` (including all non-fatal warnings; never hides caveats).
 
@@ -86,7 +86,7 @@ sc compare `
 ```
 
 The output `ComparisonReport` JSON includes:
-- Aligned latency distributions (`p50`, `p95`, `p99`, `mean`) in integer nanoseconds.
+- Per-operation `operation_comparisons` with `baseline_exclusive_ns` / `candidate_exclusive_ns` distributions (`p50_ns`, `p95_ns`, `p99_ns`, `min_ns`, `max_ns`, `sample_count`) plus `delta_p50_ns` / `delta_p95_ns`, and whole-request distributions (`all_outcomes_*`, `matched_success_*`), all in integer nanoseconds.
 - Explicit flags for unmatched operations, workload/scenario mismatches, incomplete data, clock skew, and candidate error-rate increases.
 
 ---
@@ -103,7 +103,7 @@ sc simulate `
   > simulation.json
 ```
 
-`SimulationResult` explicitly stamps `"provenance": "simulated"`, lists all modeling assumptions, and reports whether the critical path switched (`path_switched: true/false`).
+`SimulationResult` explicitly stamps `"provenance": "SIMULATED"`, lists all modeling `assumptions`, reports `baseline_critical_path_ns`, `simulated_critical_path_ns`, and `predicted_savings_ns`, and reports whether the critical path switched (`path_switched: true/false`, plus `baseline_critical_nodes` / `simulated_critical_nodes`).
 
 ---
 

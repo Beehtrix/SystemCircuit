@@ -7,7 +7,11 @@
 #
 # Security defaults:
 # - Runs as unprivileged user `systemcircuit` (UID/GID 10001).
-# - Default CMD binds to loopback `127.0.0.1:8090`.
+# - Default CMD binds to loopback `127.0.0.1:8090` *inside the container*, so it is NOT
+#   reachable through `docker run -p`. To reach it from the host, override the args, e.g.
+#     docker run -p 127.0.0.1:8090:8090 -v "$PWD/keys.json:/etc/systemcircuit/api-keys/keys.json:ro" <image>
+#       serve --bind 0.0.0.0:8090 --allow-non-loopback --auth bearer
+#       --api-keys-file /etc/systemcircuit/api-keys/keys.json --store /data/runs
 # - In Kubernetes / container orchestrators behind an authenticated ingress or
 #   service mesh, override CMD args with a real auth provider (`bearer` or `oidc`), e.g.:
 #     ["serve", "--bind", "0.0.0.0:8090", "--allow-non-loopback", "--auth", "bearer", "--api-keys-file", "/etc/systemcircuit/api-keys/keys.json", "--store", "/data/runs"]
@@ -75,8 +79,6 @@ RUN apt-get update \
 COPY --from=rust-builder --chown=10001:10001 /build/target/release/sc /usr/local/bin/sc
 # Static UI bundle for ingress/side-car hosting (`sc serve` does not serve it).
 COPY --from=ui-builder --chown=10001:10001 /ui/dist /usr/share/systemcircuit/ui
-
-ENV RUST_LOG=info
 
 WORKDIR /data
 USER 10001:10001

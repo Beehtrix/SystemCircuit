@@ -48,7 +48,7 @@ Helper SDKs for .NET, Node.js, Python, Go, Java, and C++ live under [`sdk/`](htt
           analysis: critical path + slack + ties  ->  attribution by operation
                                               |
                                               v
-          store: traces/input.json, graphs/<trace>.json,
+          store: traces/normalized.json, graphs/<trace>.json,
                  analysis/<trace>.path.json, analysis/<trace>.attribution.json,
                  manifest.json (SHA-256 of every artifact)
                                               |
@@ -58,7 +58,7 @@ Helper SDKs for .NET, Node.js, Python, Go, Java, and C++ live under [`sdk/`](htt
        (read)             (analysis::compare)           (simulation)          (HTML, React)
 ```
 
-Import does the expensive work once. The critical path and attribution are computed at import and stored next to the graph. `sc graph` verifies the run's hashes and reads them back rather than recomputing them.
+Import does the expensive work once. The critical path and attribution are computed at import and stored next to the graph. `sc graph` verifies each artifact's hash as it reads it back rather than recomputing it.
 
 ## Interfaces you can extend
 
@@ -83,16 +83,16 @@ A store is a directory of runs (`.systemcircuit/runs` by default). Each run is a
 
 ```text
 .systemcircuit/runs/
-  worked-example/
+  order-csharp-baseline/
     manifest.json
-    traces/input.json
-    graphs/00000000000000000000000000000001.json
-    analysis/00000000000000000000000000000001.path.json
-    analysis/00000000000000000000000000000001.attribution.json
+    traces/normalized.json
+    graphs/9575f068b38234b07c60574fd7144489.json
+    analysis/9575f068b38234b07c60574fd7144489.path.json
+    analysis/9575f068b38234b07c60574fd7144489.attribution.json
 ```
 
-- `traces/input.json` is a byte-for-byte copy of the file you imported. Redaction applies to the graph, not to this copy, so treat the store as being as sensitive as your raw traces.
-- `manifest.json` records the run ID, source revision, workload ID, creation time, and the SHA-256 digest of every artifact.
+- `traces/normalized.json` is the normalized, redacted trace: spans with only allowlisted attributes, plus `input_sha256`, the SHA-256 of the exact bytes you submitted. The raw input file is not stored. A run imported from a pre-built `GraphSnapshot` has no `traces/` entry; only the graph and analysis are stored.
+- `manifest.json` records the run ID, source revision, workload ID, creation time, and the SHA-256 digest of every artifact. Every read of an artifact, by the CLI or the HTTP API, re-checks its digest and fails on a mismatch (`409 INTEGRITY_FAILED` over HTTP).
 - Runs are immutable. Importing to an existing run ID fails.
 - Run, trace, and tenant IDs must match `[A-Za-z0-9._-]+`, which prevents path traversal.
 - `sc export --run <id> --out <dir>` verifies every digest before copying the run, so tampering or corruption is detected.

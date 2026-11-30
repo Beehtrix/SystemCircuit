@@ -6,8 +6,15 @@ Designed to complement existing `@opentelemetry/api` instrumentation without rep
 
 ## Installation
 
+`@systemcircuit/sdk` is **not yet published to npm**. Build it from this repository and install it by path:
+
 ```bash
-npm install @systemcircuit/sdk @opentelemetry/api
+# From the repository root
+npm --prefix sdk/node ci
+npm --prefix sdk/node run build
+
+# From your application directory
+npm install /path/to/SystemCircuit/sdk/node @opentelemetry/api
 ```
 
 ## Usage

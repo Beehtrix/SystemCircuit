@@ -125,7 +125,9 @@ fn e2e_worked_example_import_graph_export_view() {
         imported.trace_ids,
         vec!["00000000000000000000000000000001".to_owned()]
     );
-    assert!(imported
+    // A pre-built GraphSnapshot import stores the graph itself; there is no separate trace form,
+    // and the raw input bundle is never persisted.
+    assert!(!imported
         .manifest_artifacts
         .contains_key("traces/input.json"));
     assert!(imported
@@ -177,7 +179,7 @@ fn e2e_worked_example_import_graph_export_view() {
         serde_json::from_slice(&export_stdout).expect("parse exported RunManifest");
     assert_eq!(manifest.run_id, "worked-run-01");
     assert!(export_dir.join("manifest.json").is_file());
-    assert!(export_dir.join("traces/input.json").is_file());
+    assert!(!export_dir.join("traces/input.json").exists());
     assert!(export_dir
         .join("graphs/00000000000000000000000000000001.json")
         .is_file());
@@ -1133,7 +1135,7 @@ fn e2e_import_vendor_formats_and_plugins_command() {
     );
     assert_eq!(
         plugins.storage_backends,
-        vec!["file", "s3", "azblob", "gcs", "s3-compatible"]
+        vec!["file", "s3", "azblob", "gcs"]
     );
     assert_eq!(
         plugins.event_brokers,
@@ -1362,6 +1364,154 @@ fn worker_eventgrid_push_only_and_serve_events_validation() {
         assert!(
             stderr.contains("kafka"),
             "stderr must name Cargo feature 'kafka', got: {stderr}"
+        );
+    }
+}
+
+fn graph_json(store: &Path, run: &str) -> serde_json::Value {
+    let out = run_sc_ok(&["graph", "--run", run, "--store", store.to_str().unwrap()]);
+    serde_json::from_slice(&out).expect("parse sc graph JSON")
+}
+
+#[test]
+fn plain_parent_child_trace_gets_full_critical_path_and_raw_input_is_not_stored() {
+    let tmp = TempTestDir::new("plain-tree");
+    let store = tmp.path().join("runs");
+    let fixture = workspace_root().join("fixtures/synthetic/otlp/plain_parent_child.otlp.json");
+    run_sc_ok(&[
+        "import",
+        fixture.to_str().unwrap(),
+        "--run",
+        "plain",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+
+    // Root (100ms) with db (10-80ms) and cache (10-30ms) in parallel: the request's critical path
+    // is db (70ms) followed by the root's own time (30ms) = the full 100ms; cache has 50ms slack.
+    let g = graph_json(&store, "plain");
+    let cp = &g["critical_path"];
+    assert_eq!(cp["critical_path_duration_ns"], 100_000_000);
+    assert_eq!(cp["observed_wall_duration_ns"], 100_000_000);
+    assert_eq!(cp["unexplained_gap_ns"], 0);
+    assert_eq!(
+        cp["critical_path_node_ids"],
+        serde_json::json!(["a000000000000002", "a000000000000001"])
+    );
+    assert_eq!(
+        cp["node_timings"]["a000000000000003"]["slack_ns"],
+        50_000_000
+    );
+    assert_eq!(cp["outcome_node_id"], "a000000000000001");
+
+    // The raw upload (which carried a `password` attribute) is never persisted: only the
+    // normalized, redacted trace is stored.
+    let run_dir = store.join("plain");
+    assert!(!run_dir.join("traces/input.json").exists());
+    assert!(run_dir.join("traces/normalized.json").is_file());
+    for entry in walk(&run_dir) {
+        let text = fs::read_to_string(&entry).unwrap_or_default();
+        assert!(
+            !text.contains("sc-test-secret-do-not-store"),
+            "secret leaked into {}",
+            entry.display()
+        );
+    }
+}
+
+#[test]
+fn contradictory_span_link_is_ignored_and_critical_path_never_exceeds_wall_time() {
+    let tmp = TempTestDir::new("causality");
+    let store = tmp.path().join("runs");
+    let fixture = workspace_root().join("fixtures/synthetic/otlp/valid_order_trace.otlp.json");
+    run_sc_ok(&[
+        "import",
+        fixture.to_str().unwrap(),
+        "--run",
+        "order",
+        "--store",
+        store.to_str().unwrap(),
+    ]);
+
+    // pricing.quote links to inventory.check as a predecessor but starts at 10ms, long before
+    // inventory ends at 80ms. Chaining them would claim 110ms for a 100ms request.
+    let g = graph_json(&store, "order");
+    let cp = &g["critical_path"];
+    assert_eq!(cp["critical_path_duration_ns"], 100_000_000);
+    assert!(cp["critical_path_duration_ns"].as_u64() <= cp["observed_wall_duration_ns"].as_u64());
+    assert!(cp["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["code"] == "CAUSALITY_CONFLICT"));
+    assert_ne!(cp["evidence"]["confidence"], "exact");
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).expect("read dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            files.extend(walk(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
+fn short_sequential_siblings_are_chained_without_gaps() {
+    // Sub-millisecond spans under a synchronized clock: the 1ms tolerance must not let a span
+    // count as its own predecessor and drop the real sibling ordering.
+    let tmp = TempTestDir::new("short-siblings");
+    let store = tmp.path().join("runs");
+    for (run, file) in [
+        ("csharp", "csharp-order-gold.otlp.json"),
+        ("rust", "rust-order-gold.otlp.json"),
+    ] {
+        let fixture = workspace_root()
+            .join("fixtures/migration/traces")
+            .join(file);
+        run_sc_ok(&[
+            "import",
+            fixture.to_str().unwrap(),
+            "--run",
+            run,
+            "--store",
+            store.to_str().unwrap(),
+        ]);
+        let g = graph_json(&store, run);
+        let cp = &g["critical_path"];
+        assert_eq!(cp["unexplained_gap_ns"], 0, "{run}: {cp}");
+        assert_eq!(
+            cp["critical_path_duration_ns"], cp["observed_wall_duration_ns"],
+            "{run}"
+        );
+        let names: Vec<String> = cp["critical_path_node_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                g["graph"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|n| n["id"] == *id)
+                    .and_then(|n| n["canonical_operation_id"].as_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "order.validate",
+                "order.inventory",
+                "order.persist",
+                "order.create"
+            ],
+            "{run}"
         );
     }
 }

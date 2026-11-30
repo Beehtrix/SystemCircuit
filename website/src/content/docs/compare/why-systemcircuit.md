@@ -11,7 +11,7 @@ This page lists the situations where that helps, the feature behind each one, an
 
 A slow span is not always a span worth optimizing. If it runs in parallel with something slower, making it faster changes nothing.
 
-SystemCircuit turns each trace into a causal execution graph, computes the exact critical path and per-operation slack, and attributes time to operations without double counting overlapping work. Operations with zero slack are the ones that move end-to-end latency. Clock skew, missing parents, and unexplained gaps are reported as warnings, not hidden.
+SystemCircuit turns each trace into a causal execution graph, computes the exact critical path and per-operation slack, and attributes time to operations without double counting overlapping work. Operations with zero slack are the ones that move end-to-end latency. Plain OpenTelemetry traces work as they are: dependencies are derived from parent/child spans and their timestamps, and span links add explicit ones. Clock skew, missing parents, and unexplained gaps are reported as warnings, not hidden.
 
 - Read [critical path](/SystemCircuit/learn/critical-path/) and [concepts](/SystemCircuit/learn/concepts/).
 - Try it with the [quickstart](/SystemCircuit/start/quickstart/).
@@ -46,7 +46,7 @@ Before you spend a sprint on a cache or a faster query, you can ask what end-to-
 
 A simulation tells you what might help. An experiment tells you whether it did.
 
-`sc experiment plan` and `sc experiment run` execute baseline and candidate arms with randomized, interleaved repeats and report deterministic bootstrap confidence intervals. Experiments are deny-by-default: they run only in allowlisted environments (`local`, `ci`, `staging-isolated`), refuse expired or over-long manifests, abort when the parity gate fails, and roll back on error-rate increases. Results are written to SHA-256 content-addressed evidence bundles.
+The experiment runner in the `systemcircuit-experiments` library executes baseline and candidate arms with randomized, interleaved repeats and reports deterministic bootstrap confidence intervals. From the CLI, `sc experiment plan` checks a manifest and `sc experiment run` authorizes it as a dry run (`"status": "authorized_dry_run"`); neither executes the arms. Experiments are deny-by-default: they run only in allowlisted environments (`local`, `ci`, `staging-isolated`), refuse expired or over-long manifests, abort when the parity gate fails, and roll back on error-rate increases. Results are written to SHA-256 content-addressed evidence bundles.
 
 - Read [experiments](/SystemCircuit/learn/experiments/).
 

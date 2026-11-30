@@ -50,7 +50,7 @@ The cloud storage features build their clients with the `object_store` crate's `
 For the complete list, see the `object_store` builder documentation for `AmazonS3Builder::from_env`, `MicrosoftAzureBuilder::from_env`, and `GoogleCloudStorageBuilder::from_env`, and the AWS SDK for Rust credential provider chain.
 
 :::caution
-For `s3://` URIs the region always comes from the URI (`?region=`, default `us-east-1`), so `AWS_REGION` and `AWS_DEFAULT_REGION` do not affect S3 storage. They do affect SQS. The account and container for `azblob://` and the bucket for `s3://` and `gcs://` also come from the URI, overriding any `AZURE_STORAGE_ACCOUNT_NAME` or bucket variable.
+For `s3://` URIs, `?region=` wins; otherwise `AWS_REGION`, then `AWS_DEFAULT_REGION`; otherwise `us-east-1`. The same variables also set the SQS region. The account and container for `azblob://` and the bucket for `s3://` and `gcs://` also come from the URI, overriding any `AZURE_STORAGE_ACCOUNT_NAME` or bucket variable.
 :::
 
 Credentials are never accepted in storage URIs. See [Storage URIs](/SystemCircuit/reference/storage-uris/).

@@ -162,6 +162,29 @@ fn validate_safe_rel_path(rel_path: &str) -> Result<(), ContractError> {
     Ok(())
 }
 
+/// Checks `bytes` against the SHA-256 digest recorded for `rel_path` in `manifest`.
+///
+/// Returns [`ContractError::Integrity`] if the artifact is not recorded or its content changed.
+pub fn verify_artifact_digest(
+    manifest: &RunManifest,
+    run_id: &str,
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<(), ContractError> {
+    let Some(expected) = manifest.artifacts.get(rel_path) else {
+        return Err(ContractError::Integrity(format!(
+            "artifact '{rel_path}' in run '{run_id}' is not recorded in the run manifest"
+        )));
+    };
+    let actual = systemcircuit_contracts::sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(ContractError::Integrity(format!(
+            "artifact '{rel_path}' in run '{run_id}' does not match its recorded SHA-256 digest (expected {expected}, found {actual})"
+        )));
+    }
+    Ok(())
+}
+
 /// Versioned manifest describing a run bundle and the SHA-256 digests of all its artifacts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunManifest {
@@ -377,6 +400,8 @@ impl LocalRunStore {
                 "failed to read artifact '{rel_path}' in run '{run_id}': {err}"
             ))
         })?;
+        let manifest = self.read_manifest(run_id)?;
+        verify_artifact_digest(&manifest, run_id, rel_path, &bytes)?;
         serde_json::from_slice(&bytes).map_err(|err| {
             ContractError::Serialization(format!(
                 "failed to parse JSON artifact '{rel_path}' in run '{run_id}': {err}"
