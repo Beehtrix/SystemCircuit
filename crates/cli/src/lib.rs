@@ -191,9 +191,9 @@ pub enum Commands {
         /// Socket address to bind the HTTP listener to (loopback-only by default).
         #[arg(long, default_value = DEFAULT_SERVE_BIND)]
         bind: String,
-        /// Local run store root directory.
+        /// Run store root directory path or storage URI (`file://`, `s3://`, `azblob://`, `gcs://`).
         #[arg(long, default_value = DEFAULT_STORE_DIR)]
-        store: PathBuf,
+        store: String,
         /// Explicit opt-in required to bind to a non-loopback address.
         #[arg(long, default_value_t = false)]
         allow_non_loopback: bool,
@@ -465,9 +465,15 @@ pub fn execute(cli: Cli) -> Result<String, ContractError> {
             })?;
             let auth_mode: AuthMode = auth.parse()?;
             let rate_limit = resolve_rate_limit(rate_limit_rps, rate_limit_burst)?;
+            let (store_root, store_uri) = if store.contains("://") {
+                (PathBuf::from(DEFAULT_STORE_DIR), Some(store))
+            } else {
+                (PathBuf::from(store), None)
+            };
             let config = ServerConfig {
                 bind_addr,
-                store_root: store,
+                store_root,
+                store_uri,
                 allow_non_loopback,
                 auth_mode,
                 api_keys_file,

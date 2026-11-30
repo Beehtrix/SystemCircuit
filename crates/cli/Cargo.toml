@@ -11,6 +11,29 @@ description = "SystemCircuit CLI (sc) for trace import, graph analysis, comparis
 name = "sc"
 path = "src/main.rs"
 
+[features]
+default = []
+cloud-object-store = [
+    "systemcircuit-store/cloud-object-store",
+    "systemcircuit-server/cloud-object-store",
+]
+cloud-aws = [
+    "cloud-object-store",
+    "systemcircuit-store/cloud-aws",
+    "systemcircuit-server/cloud-aws",
+]
+cloud-azure = [
+    "cloud-object-store",
+    "systemcircuit-store/cloud-azure",
+    "systemcircuit-server/cloud-azure",
+]
+cloud-gcp = [
+    "cloud-object-store",
+    "systemcircuit-store/cloud-gcp",
+    "systemcircuit-server/cloud-gcp",
+]
+cloud-storage = ["cloud-aws", "cloud-azure", "cloud-gcp"]
+
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }
 systemcircuit-contracts = { path = "../contracts" }

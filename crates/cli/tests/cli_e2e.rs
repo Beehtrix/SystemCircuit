@@ -1213,3 +1213,39 @@ fn serve_fail_closed_auth_and_rate_limit_flags() {
         "stderr must mention --rate-limit-rps, got: {stderr}"
     );
 }
+
+#[test]
+fn serve_cloud_store_uri_validation_and_feature_gate() {
+    // 1. Credential query parameters in --store URI are always rejected regardless of features.
+    let out = run_sc(&[
+        "serve",
+        "--store",
+        "s3://my-bucket/prefix?access_key=AKIAEXAMPLE",
+    ]);
+    assert!(
+        !out.status.success(),
+        "sc serve with credential query param in --store MUST fail"
+    );
+    assert!(out.stdout.is_empty(), "stdout must be empty on error");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("credential query parameter") && stderr.contains("forbidden"),
+        "stderr must reject credential query params, got: {stderr}"
+    );
+
+    // 2. When cloud-aws is disabled, s3:// URI must fail naming 'cloud-aws'.
+    #[cfg(not(feature = "cloud-aws"))]
+    {
+        let out = run_sc(&["serve", "--store", "s3://my-bucket/prefix"]);
+        assert!(
+            !out.status.success(),
+            "sc serve --store s3://my-bucket/prefix MUST fail when cloud-aws is disabled"
+        );
+        assert!(out.stdout.is_empty(), "stdout must be empty on error");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cloud-aws"),
+            "stderr must name Cargo feature 'cloud-aws', got: {stderr}"
+        );
+    }
+}

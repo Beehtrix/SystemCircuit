@@ -7,6 +7,14 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Localhost-only HTTP API server for SystemCircuit explorer and queries"
 
+[features]
+default = []
+cloud-object-store = ["systemcircuit-store/cloud-object-store"]
+cloud-aws = ["cloud-object-store", "systemcircuit-store/cloud-aws"]
+cloud-azure = ["cloud-object-store", "systemcircuit-store/cloud-azure"]
+cloud-gcp = ["cloud-object-store", "systemcircuit-store/cloud-gcp"]
+cloud-storage = ["cloud-aws", "cloud-azure", "cloud-gcp"]
+
 [dependencies]
 systemcircuit-analysis = { path = "../analysis" }
 systemcircuit-contracts = { path = "../contracts" }

@@ -36,12 +36,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use systemcircuit_analysis::{
     attribute_trace, compare_runs, critical_path, AttributionReport, PathResult,
 };
 use systemcircuit_contracts::{
-    canonical_json_bytes, sha256_hex, ComparisonReport, ContractError, EvidenceClass,
+    canonical_json_bytes, sha256_hex, ArtifactHash, ComparisonReport, ContractError, EvidenceClass,
     ExperimentManifest, GraphSnapshot, OperationMapping, SimulationRequest, SimulationResult,
     SCHEMA_VERSION_V1,
 };
@@ -49,7 +50,12 @@ use systemcircuit_experiments::{authorize_manifest, EnvironmentPolicy};
 use systemcircuit_graph::{build_run_graphs, GraphPolicy};
 use systemcircuit_ingest::{normalize_auto, AdapterRegistry, IngestPolicy};
 use systemcircuit_simulation::simulate;
-use systemcircuit_store::{validate_safe_id, LocalRunStore, RunManifest, MANIFEST_FILENAME};
+use systemcircuit_store::{
+    open_cloud_store, validate_safe_id, LocalRunStore, RunManifest, StorageBackendConfig,
+    MANIFEST_FILENAME,
+};
+#[cfg(feature = "cloud-object-store")]
+use systemcircuit_store::{ObjectStoreArtifactStore, ObjectStoreMetadataIndex, TenantScopedStore};
 
 /// Default port for the localhost-only HTTP v1 server.
 pub const DEFAULT_PORT: u16 = 8090;
@@ -110,13 +116,162 @@ pub struct RateLimitConfig {
     pub burst: u64,
 }
 
+/// Unified run store handle supporting local filesystem and feature-gated cloud object stores.
+#[derive(Debug, Clone)]
+pub enum ServerRunStore {
+    /// Local filesystem content-addressed run store.
+    Local(LocalRunStore),
+    /// Cloud object-store backed multi-tenant run store (`s3://`, `azblob://`, `gcs://`).
+    #[cfg(feature = "cloud-object-store")]
+    Cloud(Arc<TenantScopedStore<ObjectStoreArtifactStore, ObjectStoreMetadataIndex>>),
+}
+
+impl ServerRunStore {
+    fn list_runs(&self, tenant_id: &str) -> Result<Vec<String>, ContractError> {
+        match self {
+            Self::Local(base) => tenant_store(base, tenant_id)?.list_runs(),
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.list_runs(tenant_id),
+        }
+    }
+
+    fn read_manifest_checked(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<RunManifest, ApiError> {
+        validate_safe_id(run_id)
+            .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
+
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id).map_err(ApiError::from_contract)?;
+                let manifest_path = store.root().join(run_id).join(MANIFEST_FILENAME);
+                if !manifest_path.is_file() {
+                    return Err(ApiError::not_found(
+                        "RUN_NOT_FOUND",
+                        format!("run '{run_id}' not found"),
+                    ));
+                }
+                store.read_manifest(run_id).map_err(ApiError::from_contract)
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.read_manifest(tenant_id, run_id).map_err(|err| {
+                let msg = err.to_string();
+                if msg.contains("manifest not found") {
+                    ApiError::not_found("RUN_NOT_FOUND", format!("run '{run_id}' not found"))
+                } else {
+                    ApiError::from_contract(err)
+                }
+            }),
+        }
+    }
+
+    fn verify_and_read_manifest(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<RunManifest, ApiError> {
+        let _ = self.read_manifest_checked(tenant_id, run_id)?;
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id).map_err(ApiError::from_contract)?;
+                store
+                    .verify_run_integrity(run_id)
+                    .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
+                store
+                    .read_manifest(run_id)
+                    .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => {
+                store
+                    .verify_run_integrity(tenant_id, run_id)
+                    .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
+                store
+                    .read_manifest(tenant_id, run_id)
+                    .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))
+            }
+        }
+    }
+
+    fn read_json_artifact<T: DeserializeOwned>(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        rel_path: &str,
+    ) -> Result<T, ContractError> {
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                store.read_json_artifact(run_id, rel_path)
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.read_json_artifact(tenant_id, run_id, rel_path),
+        }
+    }
+
+    fn init_run(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        source_revision: &str,
+        workload_id: &str,
+    ) -> Result<RunManifest, ContractError> {
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                store.init_run(run_id, source_revision, workload_id)
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.init_run(tenant_id, run_id, source_revision, workload_id),
+        }
+    }
+
+    fn write_raw_artifact(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<ArtifactHash, ContractError> {
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                store.write_raw_artifact(run_id, rel_path, bytes)
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.write_raw_artifact(tenant_id, run_id, rel_path, bytes),
+        }
+    }
+
+    fn write_json_artifact<T: Serialize>(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+        rel_path: &str,
+        value: &T,
+    ) -> Result<ArtifactHash, ContractError> {
+        match self {
+            Self::Local(base) => {
+                let store = tenant_store(base, tenant_id)?;
+                store.write_json_artifact(run_id, rel_path, value)
+            }
+            #[cfg(feature = "cloud-object-store")]
+            Self::Cloud(store) => store.write_json_artifact(tenant_id, run_id, rel_path, value),
+        }
+    }
+}
+
 /// Runtime configuration for the SystemCircuit HTTP v1 server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     /// Socket address to bind the HTTP listener to. Defaults to `127.0.0.1:8090`.
     pub bind_addr: SocketAddr,
-    /// Root directory of the [`LocalRunStore`].
+    /// Root directory of the [`LocalRunStore`] (used when `store_uri` is `None`).
     pub store_root: PathBuf,
+    /// Optional storage URI (`file://`, `s3://`, `azblob://`, `gcs://`) or bare path overriding `store_root`.
+    pub store_uri: Option<String>,
     /// Explicit opt-in required to bind to a non-loopback address (defaults to `false`).
     pub allow_non_loopback: bool,
     /// Authentication mode (defaults to [`AuthMode::None`]).
@@ -134,6 +289,7 @@ impl Default for ServerConfig {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
             store_root: PathBuf::from(DEFAULT_STORE_ROOT),
+            store_uri: None,
             allow_non_loopback: false,
             auth_mode: AuthMode::None,
             api_keys_file: None,
@@ -155,8 +311,8 @@ pub fn validate_bind_addr(config: &ServerConfig) -> Result<(), ContractError> {
     Ok(())
 }
 
-/// Validates the full [`ServerConfig`], enforcing fail-closed bind, authentication, and
-/// rate-limiting policies before opening storage or binding a socket.
+/// Validates the full [`ServerConfig`], enforcing fail-closed bind, authentication, storage URI,
+/// and rate-limiting policies before opening storage or binding a socket.
 pub fn validate_server_config(config: &ServerConfig) -> Result<(), ContractError> {
     validate_bind_addr(config)?;
 
@@ -197,13 +353,54 @@ pub fn validate_server_config(config: &ServerConfig) -> Result<(), ContractError
         }
     }
 
+    if let Some(ref uri) = config.store_uri {
+        if uri.contains("://") {
+            let _ = StorageBackendConfig::from_uri(uri)?;
+        }
+    }
+
     Ok(())
 }
 
-/// Starts the HTTP v1 server after enforcing [`validate_server_config`] and opening `config.store_root`.
+/// Opens the configured [`ServerRunStore`] from `config.store_uri` (if set) or `config.store_root`.
+pub fn open_server_store(config: &ServerConfig) -> Result<ServerRunStore, ContractError> {
+    if let Some(ref uri) = config.store_uri {
+        if uri.contains("://") {
+            let backend = StorageBackendConfig::from_uri(uri)?;
+            return match backend {
+                StorageBackendConfig::LocalFs { root } => {
+                    Ok(ServerRunStore::Local(LocalRunStore::create_or_open(root)?))
+                }
+                other => {
+                    let cloud_store = open_cloud_store(&other)?;
+                    #[cfg(feature = "cloud-object-store")]
+                    {
+                        Ok(ServerRunStore::Cloud(Arc::new(cloud_store)))
+                    }
+                    #[cfg(not(feature = "cloud-object-store"))]
+                    {
+                        let _ = cloud_store;
+                        Err(ContractError::Unsupported(
+                            "cloud object storage is disabled in this build".to_owned(),
+                        ))
+                    }
+                }
+            };
+        }
+        return Ok(ServerRunStore::Local(LocalRunStore::create_or_open(
+            PathBuf::from(uri),
+        )?));
+    }
+
+    Ok(ServerRunStore::Local(LocalRunStore::create_or_open(
+        &config.store_root,
+    )?))
+}
+
+/// Starts the HTTP v1 server after enforcing [`validate_server_config`] and opening the configured store.
 pub async fn serve(config: ServerConfig) -> Result<(), ContractError> {
     validate_server_config(&config)?;
-    let store = LocalRunStore::create_or_open(&config.store_root)?;
+    let store = open_server_store(&config)?;
 
     let auth: Arc<dyn TenantAuthProvider> = match config.auth_mode {
         AuthMode::None => Arc::new(LoopbackNoAuth),
@@ -226,7 +423,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ContractError> {
         .rate_limit
         .map(|rl| Arc::new(TokenBucketRateLimiter::new(rl.burst, rl.rps)));
 
-    let router = build_router_with_options(store, auth, rate_limiter);
+    let router = build_router_with_run_store(store, auth, rate_limiter);
 
     let listener = tokio::net::TcpListener::bind(config.bind_addr)
         .await
@@ -628,7 +825,7 @@ impl JobRegistry {
 
 #[derive(Clone)]
 struct AppState {
-    store: Arc<LocalRunStore>,
+    store: ServerRunStore,
     jobs: JobRegistry,
     environment_policy: EnvironmentPolicy,
     ingest_policy: IngestPolicy,
@@ -653,11 +850,22 @@ pub fn build_router_with_options(
     auth: Arc<dyn TenantAuthProvider>,
     rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
 ) -> Router {
+    build_router_with_run_store(ServerRunStore::Local(store), auth, rate_limiter)
+}
+
+/// Builds the HTTP v1 [`Router`] backed by any [`ServerRunStore`] (local filesystem or
+/// feature-gated cloud object store), an explicit [`TenantAuthProvider`], and an optional
+/// per-tenant [`TokenBucketRateLimiter`].
+pub fn build_router_with_run_store(
+    store: ServerRunStore,
+    auth: Arc<dyn TenantAuthProvider>,
+    rate_limiter: Option<Arc<TokenBucketRateLimiter>>,
+) -> Router {
     let ingest_policy = IngestPolicy::default();
     let max_body = ingest_policy.limits.max_payload_bytes.saturating_add(1024);
 
     let state = AppState {
-        store: Arc::new(store),
+        store,
         jobs: JobRegistry::default(),
         environment_policy: EnvironmentPolicy::default(),
         ingest_policy,
@@ -791,8 +999,12 @@ async fn handle_list_runs(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
 ) -> Result<Json<ListRunsResponse>, ApiError> {
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
-    let runs = store.list_runs().map_err(ApiError::from_contract)?;
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let runs = tokio::task::spawn_blocking(move || store.list_runs(&tenant_id))
+        .await
+        .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))?
+        .map_err(ApiError::from_contract)?;
     Ok(Json(ListRunsResponse { runs }))
 }
 
@@ -801,8 +1013,14 @@ async fn handle_get_manifest(
     Extension(tenant): Extension<TenantContext>,
     AxumPath(run_id): AxumPath<String>,
 ) -> Result<Json<RunManifest>, ApiError> {
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
-    let manifest = load_manifest_checked(&store, &run_id)?;
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let manifest =
+        tokio::task::spawn_blocking(move || store.read_manifest_checked(&tenant_id, &run_id))
+            .await
+            .map_err(|err| {
+                ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}"))
+            })??;
     Ok(Json(manifest))
 }
 
@@ -816,43 +1034,50 @@ async fn handle_get_graph_detail(
     validate_safe_id(&trace_id)
         .map_err(|err| ApiError::bad_request("INVALID_TRACE_ID", err.to_string()))?;
 
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
-    let manifest = load_manifest_checked(&store, &run_id)?;
-    let graph_key = format!("graphs/{trace_id}.json");
-    if !manifest.artifacts.contains_key(&graph_key) {
-        return Err(ApiError::not_found(
-            "TRACE_NOT_FOUND",
-            format!("trace '{trace_id}' not found in run '{run_id}'"),
-        ));
-    }
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let detail = tokio::task::spawn_blocking(move || -> Result<GraphDetailResponse, ApiError> {
+        let manifest = store.read_manifest_checked(&tenant_id, &run_id)?;
+        let graph_key = format!("graphs/{trace_id}.json");
+        if !manifest.artifacts.contains_key(&graph_key) {
+            return Err(ApiError::not_found(
+                "TRACE_NOT_FOUND",
+                format!("trace '{trace_id}' not found in run '{run_id}'"),
+            ));
+        }
 
-    let graph: GraphSnapshot = store
-        .read_json_artifact(&run_id, &graph_key)
-        .map_err(ApiError::from_contract)?;
+        let graph: GraphSnapshot = store
+            .read_json_artifact(&tenant_id, &run_id, &graph_key)
+            .map_err(ApiError::from_contract)?;
 
-    let path_key = format!("analysis/{trace_id}.path.json");
-    let path_result: PathResult = if manifest.artifacts.contains_key(&path_key) {
-        store
-            .read_json_artifact(&run_id, &path_key)
-            .map_err(ApiError::from_contract)?
-    } else {
-        critical_path(&graph, None).map_err(ApiError::from_contract)?
-    };
+        let path_key = format!("analysis/{trace_id}.path.json");
+        let path_result: PathResult = if manifest.artifacts.contains_key(&path_key) {
+            store
+                .read_json_artifact(&tenant_id, &run_id, &path_key)
+                .map_err(ApiError::from_contract)?
+        } else {
+            critical_path(&graph, None).map_err(ApiError::from_contract)?
+        };
 
-    let attr_key = format!("analysis/{trace_id}.attribution.json");
-    let attribution: AttributionReport = if manifest.artifacts.contains_key(&attr_key) {
-        store
-            .read_json_artifact(&run_id, &attr_key)
-            .map_err(ApiError::from_contract)?
-    } else {
-        attribute_trace(&graph, &path_result).map_err(ApiError::from_contract)?
-    };
+        let attr_key = format!("analysis/{trace_id}.attribution.json");
+        let attribution: AttributionReport = if manifest.artifacts.contains_key(&attr_key) {
+            store
+                .read_json_artifact(&tenant_id, &run_id, &attr_key)
+                .map_err(ApiError::from_contract)?
+        } else {
+            attribute_trace(&graph, &path_result).map_err(ApiError::from_contract)?
+        };
 
-    Ok(Json(GraphDetailResponse {
-        graph,
-        critical_path: path_result,
-        attribution,
-    }))
+        Ok(GraphDetailResponse {
+            graph,
+            critical_path: path_result,
+            attribution,
+        })
+    })
+    .await
+    .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))??;
+
+    Ok(Json(detail))
 }
 
 async fn handle_post_comparison(
@@ -860,12 +1085,19 @@ async fn handle_post_comparison(
     Extension(tenant): Extension<TenantContext>,
     Json(payload): Json<ComparisonApiRequest>,
 ) -> Result<Json<ComparisonReport>, ApiError> {
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
-    let baseline_snapshots = load_run_snapshots_checked(&store, &payload.baseline_run_id)?;
-    let candidate_snapshots = load_run_snapshots_checked(&store, &payload.candidate_run_id)?;
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let report = tokio::task::spawn_blocking(move || -> Result<ComparisonReport, ApiError> {
+        let baseline_snapshots =
+            load_run_snapshots_checked(&store, &tenant_id, &payload.baseline_run_id)?;
+        let candidate_snapshots =
+            load_run_snapshots_checked(&store, &tenant_id, &payload.candidate_run_id)?;
 
-    let report = compare_runs(&baseline_snapshots, &candidate_snapshots, &payload.mapping)
-        .map_err(ApiError::from_contract)?;
+        compare_runs(&baseline_snapshots, &candidate_snapshots, &payload.mapping)
+            .map_err(ApiError::from_contract)
+    })
+    .await
+    .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))??;
     Ok(Json(report))
 }
 
@@ -879,24 +1111,29 @@ async fn handle_post_simulation(
     validate_safe_id(&payload.trace_id)
         .map_err(|err| ApiError::bad_request("INVALID_TRACE_ID", err.to_string()))?;
 
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
-    let manifest = load_manifest_checked(&store, &payload.run_id)?;
-    let graph_key = format!("graphs/{}.json", payload.trace_id);
-    if !manifest.artifacts.contains_key(&graph_key) {
-        return Err(ApiError::not_found(
-            "TRACE_NOT_FOUND",
-            format!(
-                "trace '{}' not found in run '{}'",
-                payload.trace_id, payload.run_id
-            ),
-        ));
-    }
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let result = tokio::task::spawn_blocking(move || -> Result<SimulationResult, ApiError> {
+        let manifest = store.read_manifest_checked(&tenant_id, &payload.run_id)?;
+        let graph_key = format!("graphs/{}.json", payload.trace_id);
+        if !manifest.artifacts.contains_key(&graph_key) {
+            return Err(ApiError::not_found(
+                "TRACE_NOT_FOUND",
+                format!(
+                    "trace '{}' not found in run '{}'",
+                    payload.trace_id, payload.run_id
+                ),
+            ));
+        }
 
-    let graph: GraphSnapshot = store
-        .read_json_artifact(&payload.run_id, &graph_key)
-        .map_err(ApiError::from_contract)?;
+        let graph: GraphSnapshot = store
+            .read_json_artifact(&tenant_id, &payload.run_id, &graph_key)
+            .map_err(ApiError::from_contract)?;
 
-    let result = simulate(&graph, &payload.request).map_err(ApiError::from_contract)?;
+        simulate(&graph, &payload.request).map_err(ApiError::from_contract)
+    })
+    .await
+    .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))??;
     Ok(Json(result))
 }
 
@@ -925,7 +1162,7 @@ async fn handle_post_import(
         }
     }
 
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let store = state.store.clone();
     let seq = state.jobs.next_sequence();
     let run_id = resolve_or_generate_run_id(&headers, &body, "import", seq)?;
     let job_id = format!("job-{seq:06}");
@@ -990,7 +1227,7 @@ async fn handle_post_cloudevents(
         }
     }
 
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let store = state.store.clone();
     let seq = state.jobs.next_sequence();
     let run_id = match event.systemcircuitrunid {
         Some(ref explicit_run_id) => explicit_run_id.clone(),
@@ -1054,7 +1291,7 @@ fn normalize_requested_format(raw: Option<&str>) -> Result<String, ApiError> {
 
 fn spawn_import_job(
     state: &AppState,
-    store: LocalRunStore,
+    store: ServerRunStore,
     tenant_id: String,
     job_id: String,
     run_id: String,
@@ -1065,8 +1302,16 @@ fn spawn_import_job(
     let policy = state.ingest_policy.clone();
 
     tokio::spawn(async move {
+        let tenant_for_task = tenant_id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            ingest_and_store_with_format(&store, &policy, &payload_bytes, &format, &run_id)
+            ingest_and_store_with_format(
+                &store,
+                &tenant_for_task,
+                &policy,
+                &payload_bytes,
+                &format,
+                &run_id,
+            )
         })
         .await;
 
@@ -1108,22 +1353,14 @@ async fn handle_get_evidence(
     validate_safe_id(&run_id)
         .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
 
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
-    let manifest_path = store.root().join(&run_id).join(MANIFEST_FILENAME);
-    if !manifest_path.is_file() {
-        return Err(ApiError::not_found(
-            "RUN_NOT_FOUND",
-            format!("run '{run_id}' not found"),
-        ));
-    }
-
-    store
-        .verify_run_integrity(&run_id)
-        .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
-
-    let manifest = store
-        .read_manifest(&run_id)
-        .map_err(|err| ApiError::conflict("INTEGRITY_FAILED", err.to_string()))?;
+    let store = state.store.clone();
+    let tenant_id = tenant.tenant_id;
+    let run_id_for_task = run_id.clone();
+    let manifest = tokio::task::spawn_blocking(move || {
+        store.verify_and_read_manifest(&tenant_id, &run_id_for_task)
+    })
+    .await
+    .map_err(|err| ApiError::internal("TASK_JOIN_ERROR", format!("store task failed: {err}")))??;
 
     Ok(Json(EvidenceResponse {
         run_id,
@@ -1200,17 +1437,19 @@ async fn handle_post_otlp_traces(
 ) -> Result<Response, ApiError> {
     enforce_payload_limit(&body, state.ingest_policy.limits.max_payload_bytes)?;
 
-    let store = tenant_store(&state.store, &tenant.tenant_id).map_err(ApiError::from_contract)?;
+    let store = state.store.clone();
     let seq = state.jobs.next_sequence();
     let run_id = resolve_or_generate_run_id(&headers, &body, "otlp", seq)?;
     let content_type = extract_optional_header(&headers, CONTENT_TYPE.as_str())?;
 
     let policy = state.ingest_policy.clone();
     let run_id_for_task = run_id.clone();
+    let tenant_id = tenant.tenant_id;
 
     let ingest_res = tokio::task::spawn_blocking(move || {
         ingest_and_store(
             &store,
+            &tenant_id,
             &policy,
             &body,
             content_type.as_deref(),
@@ -1280,7 +1519,8 @@ fn resolve_or_generate_run_id(
 }
 
 fn ingest_and_store(
-    store: &LocalRunStore,
+    store: &ServerRunStore,
+    tenant_id: &str,
     base_policy: &IngestPolicy,
     raw_bytes: &[u8],
     content_type: Option<&str>,
@@ -1292,11 +1532,12 @@ fn ingest_and_store(
     run_id.clone_into(&mut policy.run_id);
 
     let normalized = normalize_auto(raw_bytes, content_type, &policy)?;
-    persist_normalized_run(store, &normalized, raw_bytes, run_id)
+    persist_normalized_run(store, tenant_id, &normalized, raw_bytes, run_id)
 }
 
 fn ingest_and_store_with_format(
-    store: &LocalRunStore,
+    store: &ServerRunStore,
+    tenant_id: &str,
     base_policy: &IngestPolicy,
     raw_bytes: &[u8],
     format: &str,
@@ -1309,11 +1550,12 @@ fn ingest_and_store_with_format(
 
     let registry = AdapterRegistry::default_builtin();
     let normalized = registry.normalize_with_format(format, raw_bytes, &policy)?;
-    persist_normalized_run(store, &normalized, raw_bytes, run_id)
+    persist_normalized_run(store, tenant_id, &normalized, raw_bytes, run_id)
 }
 
 fn persist_normalized_run(
-    store: &LocalRunStore,
+    store: &ServerRunStore,
+    tenant_id: &str,
     normalized: &systemcircuit_ingest::NormalizedRun,
     raw_bytes: &[u8],
     run_id: &str,
@@ -1341,14 +1583,25 @@ fn persist_normalized_run(
         analyzed.push((snapshot, path_result, attribution));
     }
 
-    store.init_run(run_id, &normalized.source_revision, &normalized.workload_id)?;
-    store.write_raw_artifact(run_id, "traces/input.otlp", raw_bytes)?;
+    store.init_run(
+        tenant_id,
+        run_id,
+        &normalized.source_revision,
+        &normalized.workload_id,
+    )?;
+    store.write_raw_artifact(tenant_id, run_id, "traces/input.otlp", raw_bytes)?;
 
     for (snapshot, path_result, attribution) in &analyzed {
         let tid = &snapshot.trace_id;
-        store.write_json_artifact(run_id, &format!("graphs/{tid}.json"), snapshot)?;
-        store.write_json_artifact(run_id, &format!("analysis/{tid}.path.json"), path_result)?;
+        store.write_json_artifact(tenant_id, run_id, &format!("graphs/{tid}.json"), snapshot)?;
         store.write_json_artifact(
+            tenant_id,
+            run_id,
+            &format!("analysis/{tid}.path.json"),
+            path_result,
+        )?;
+        store.write_json_artifact(
+            tenant_id,
             run_id,
             &format!("analysis/{tid}.attribution.json"),
             attribution,
@@ -1358,26 +1611,12 @@ fn persist_normalized_run(
     Ok(trace_ids)
 }
 
-fn load_manifest_checked(store: &LocalRunStore, run_id: &str) -> Result<RunManifest, ApiError> {
-    validate_safe_id(run_id)
-        .map_err(|err| ApiError::bad_request("INVALID_RUN_ID", err.to_string()))?;
-
-    let manifest_path = store.root().join(run_id).join(MANIFEST_FILENAME);
-    if !manifest_path.is_file() {
-        return Err(ApiError::not_found(
-            "RUN_NOT_FOUND",
-            format!("run '{run_id}' not found"),
-        ));
-    }
-
-    store.read_manifest(run_id).map_err(ApiError::from_contract)
-}
-
 fn load_run_snapshots_checked(
-    store: &LocalRunStore,
+    store: &ServerRunStore,
+    tenant_id: &str,
     run_id: &str,
 ) -> Result<Vec<GraphSnapshot>, ApiError> {
-    let manifest = load_manifest_checked(store, run_id)?;
+    let manifest = store.read_manifest_checked(tenant_id, run_id)?;
     let mut snapshots = Vec::new();
     for key in manifest.artifacts.keys() {
         if let Some(rest) = key.strip_prefix("graphs/") {
@@ -1385,7 +1624,7 @@ fn load_run_snapshots_checked(
                 validate_safe_id(trace_id)
                     .map_err(|err| ApiError::bad_request("INVALID_TRACE_ID", err.to_string()))?;
                 let snapshot: GraphSnapshot = store
-                    .read_json_artifact(run_id, key)
+                    .read_json_artifact(tenant_id, run_id, key)
                     .map_err(ApiError::from_contract)?;
                 snapshots.push(snapshot);
             }

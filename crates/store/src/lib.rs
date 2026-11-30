@@ -6,8 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cloud;
 pub mod spi;
 
+#[cfg(feature = "cloud-object-store")]
+pub use cloud::ObjectStoreRuntime;
+pub use cloud::{open_cloud_store, ObjectStoreArtifactStore, ObjectStoreMetadataIndex};
 pub use spi::{
     ArtifactStore, InMemoryArtifactStore, InMemoryMetadataIndex, MetadataIndex,
     StorageBackendConfig, TenantScopedStore,

@@ -125,6 +125,45 @@ fn parse_file_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
     Ok(StorageBackendConfig::LocalFs { root: path })
 }
 
+fn is_credential_query_param(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "access_key"
+            | "access_key_id"
+            | "aws_access_key_id"
+            | "secret_key"
+            | "secret_access_key"
+            | "aws_secret_access_key"
+            | "token"
+            | "session_token"
+            | "aws_session_token"
+            | "sas"
+            | "sas_token"
+            | "sig"
+            | "password"
+            | "key"
+            | "api_key"
+            | "account_key"
+            | "credential"
+            | "credentials"
+    )
+}
+
+fn reject_credential_query_params(scheme: &str, query: &str) -> Result<(), ContractError> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if is_credential_query_param(key) {
+            return Err(ContractError::Validation(format!(
+                "credential query parameter '{key}' is forbidden in {scheme}:// URI; supply credentials via environment variables or cloud workload/managed identity"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_s3_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
     let (path_part, query_part) = split_cloud_path_and_query("s3", rest)?;
     let (bucket, prefix) = parse_bucket_and_prefix("s3", path_part)?;
@@ -133,6 +172,7 @@ fn parse_s3_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
     let mut endpoint = None;
 
     if let Some(query) = query_part {
+        reject_credential_query_params("s3", query)?;
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
@@ -179,7 +219,8 @@ fn parse_s3_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
 
 fn parse_azblob_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
     let (path_part, query_part) = split_cloud_path_and_query("azblob", rest)?;
-    if query_part.is_some() {
+    if let Some(query) = query_part {
+        reject_credential_query_params("azblob", query)?;
         return Err(ContractError::Validation(
             "azblob:// URI does not accept query parameters".to_owned(),
         ));
@@ -212,7 +253,8 @@ fn parse_azblob_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
 
 fn parse_gcs_uri(rest: &str) -> Result<StorageBackendConfig, ContractError> {
     let (path_part, query_part) = split_cloud_path_and_query("gcs", rest)?;
-    if query_part.is_some() {
+    if let Some(query) = query_part {
+        reject_credential_query_params("gcs", query)?;
         return Err(ContractError::Validation(
             "gcs:// URI does not accept query parameters".to_owned(),
         ));
@@ -266,7 +308,10 @@ fn parse_bucket_and_prefix(
     Ok((bucket.to_owned(), prefix))
 }
 
-fn validate_and_normalize_prefix(scheme: &str, raw_prefix: &str) -> Result<String, ContractError> {
+pub(crate) fn validate_and_normalize_prefix(
+    scheme: &str,
+    raw_prefix: &str,
+) -> Result<String, ContractError> {
     let trimmed = raw_prefix.trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -287,7 +332,7 @@ fn validate_and_normalize_prefix(scheme: &str, raw_prefix: &str) -> Result<Strin
 }
 
 /// Validates an object key passed to [`ArtifactStore`] implementations.
-fn validate_object_key(key: &str) -> Result<(), ContractError> {
+pub(crate) fn validate_object_key(key: &str) -> Result<(), ContractError> {
     if key.is_empty() {
         return Err(ContractError::Validation(
             "object key must not be empty".to_owned(),
@@ -327,7 +372,7 @@ fn validate_object_key(key: &str) -> Result<(), ContractError> {
 
 /// Validates an object prefix passed to [`ArtifactStore::list_prefix`] or
 /// [`ArtifactStore::delete_prefix`].
-fn validate_object_prefix(prefix: &str) -> Result<(), ContractError> {
+pub(crate) fn validate_object_prefix(prefix: &str) -> Result<(), ContractError> {
     if prefix.is_empty() {
         return Ok(());
     }

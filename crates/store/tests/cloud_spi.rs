@@ -364,3 +364,72 @@ fn tenant_scoped_store_enforce_retention_is_strictly_tenant_scoped() {
         assert!(store.verify_run_integrity("tenant-b", run_id).unwrap());
     }
 }
+
+#[test]
+fn storage_backend_config_from_uri_rejects_credential_query_params() {
+    let credential_uris = [
+        "s3://my-bucket/prefix?access_key=AKIAEXAMPLE",
+        "s3://my-bucket/prefix?secret_key=supersecret",
+        "s3://my-bucket/prefix?token=sessiontok",
+        "s3://my-bucket/prefix?sas=sv=2022",
+        "s3://my-bucket/prefix?password=hunter2",
+        "s3://my-bucket/prefix?key=rawkey",
+        "s3://my-bucket/prefix?region=us-east-1&ACCESS_KEY=AKIAUPPER",
+        "azblob://myacct/mycontainer?sas=sv=2022",
+        "azblob://myacct/mycontainer?key=acctkey",
+        "gcs://my-bucket/prefix?token=ya29.fake",
+        "gcs://my-bucket/prefix?password=nope",
+    ];
+
+    for uri in credential_uris {
+        let err = StorageBackendConfig::from_uri(uri)
+            .expect_err(&format!("expected credential URI to be rejected: {uri}"));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("credential query parameter") && msg.contains("forbidden"),
+            "expected explicit credential rejection error for {uri}, got: {msg}"
+        );
+    }
+}
+
+#[test]
+fn open_cloud_store_reports_missing_feature_when_disabled() {
+    use systemcircuit_store::open_cloud_store;
+
+    #[cfg(not(feature = "cloud-aws"))]
+    {
+        let cfg = StorageBackendConfig::from_uri("s3://my-bucket/prefix").unwrap();
+        let err = open_cloud_store(&cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("cloud-aws"),
+            "expected error mentioning cloud-aws, got: {err}"
+        );
+    }
+
+    #[cfg(not(feature = "cloud-azure"))]
+    {
+        let cfg = StorageBackendConfig::from_uri("azblob://myacct/mycontainer/prefix").unwrap();
+        let err = open_cloud_store(&cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("cloud-azure"),
+            "expected error mentioning cloud-azure, got: {err}"
+        );
+    }
+
+    #[cfg(not(feature = "cloud-gcp"))]
+    {
+        let cfg = StorageBackendConfig::from_uri("gcs://my-bucket/prefix").unwrap();
+        let err = open_cloud_store(&cfg).unwrap_err();
+        assert!(
+            err.to_string().contains("cloud-gcp"),
+            "expected error mentioning cloud-gcp, got: {err}"
+        );
+    }
+
+    let local_cfg = StorageBackendConfig::from_uri("file:///tmp/sc-runs").unwrap();
+    let err = open_cloud_store(&local_cfg).unwrap_err();
+    assert!(
+        err.to_string().contains("LocalRunStore"),
+        "expected error explaining LocalRunStore for file://, got: {err}"
+    );
+}

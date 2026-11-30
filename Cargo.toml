@@ -38,6 +38,8 @@ hex = "0.4"
 jsonschema = { version = "0.28", default-features = false }
 flate2 = "1.0"
 prost = "0.13"
+object_store = { version = "0.11", default-features = false }
+futures-util = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
