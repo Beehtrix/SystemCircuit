@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "systemcircuit-sdk"
+version = "0.1.0a0"
+description = "Canonical OpenTelemetry operation annotation and sensitive-key guard SDK for SystemCircuit."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+otel = ["opentelemetry-api>=1.20.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

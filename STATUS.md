@@ -48,7 +48,11 @@
 - `dotnet build examples/synthetic-order-csharp --configuration Release && dotnet test ...` — **PASS** (**6 passed, 0 failed**)
 - `dotnet build sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release && dotnet test ...` — **PASS** (**18 passed, 0 failed**)
 - `cd ui && npm run build` (`tsc --noEmit && vite build`) — **PASS** (React 19 + `@xyflow/react` MIT core + 7-vendor deep-links, 61 modules, 0 vulnerabilities)
-- **Combined Automated Tests**: **176 passed, 0 failed, 0 skipped/ignored**
+- **Combined Automated Tests (Verified Locally)**: **191 passed, 0 failed, 0 skipped/ignored** (`152` Rust + `6` C# Order API + `18` .NET SDK + `8` TypeScript/Node SDK + `7` Python SDK)
+- **7-Language SDK Suite & Public OSS Readiness**:
+  - Locally verified: **Rust** (`crates/sdk`), **C# / .NET** (`sdk/dotnet/`), **TypeScript / Node.js** (`sdk/node/`, `8/8`), **Python** (`sdk/python/`, `7/7`).
+  - Authored & wired into GitHub Actions CI (`.github/workflows/ci.yml`, verified on Ubuntu CI runners since Go/Java/C++ compilers are not installed on this Windows host): **Go** (`sdk/go/`), **Java** (`sdk/java/`), **C++17** (`sdk/cpp/`).
+  - Public OSS community files: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, refreshed `README.md`.
 - **M8 Pluggable Cloud & Multi-Vendor Deliverables**:
   - `crates/ingest/src/adapters/`: `TelemetryAdapter` SPI + `AdapterRegistry` with built-in adapters for **OTLP, Datadog, Elastic APM, Grafana Tempo, New Relic, Azure Kusto / App Insights, Splunk, and Google Chronicle (UDM)** + 7 synthetic fixtures under `fixtures/synthetic/vendors/`.
   - `crates/store/src/spi.rs`: Cloud-agnostic `ArtifactStore` & `MetadataIndex` SPI + `StorageBackendConfig::from_uri` (`file://`, `s3://`, `azblob://`, `gcs://`) + hard multi-tenant `TenantScopedStore`.

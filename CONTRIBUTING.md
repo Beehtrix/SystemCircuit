@@ -1,0 +1,125 @@
+# Contributing to SystemCircuit
+
+Thank you for your interest in contributing to **SystemCircuit**! SystemCircuit is an Apache-2.0 licensed, Rust-first, deterministic causal observability platform with zero mandatory AI/LLM runtime dependencies.
+
+All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+---
+
+## Core Engineering Policies
+
+1. **Zero AI/LLM Runtime Dependencies (`ADR-0006`)**: Core Rust crates, SDKs, CLI, server, and UI must remain 100% deterministic with zero AI, LLM, or ML inference runtime dependencies (enforced via `deny.toml`).
+2. **Permissive Licenses Only (`ADR-0006`)**: All third-party dependencies must use approved permissive SPDX licenses (`Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `Unlicense`, `MIT-0`, `BSL-1.0`, `CC0-1.0`). Copyleft dependencies are rejected in CI by `cargo-deny`.
+3. **Memory Safety**: `#![forbid(unsafe_code)]` is enforced across the entire Rust workspace (`Cargo.toml`).
+4. **Evidence & Epistemic Honesty**: Never hide warnings, sampling caveats, clock-skew flags, unexplained gaps, or ties in CLI, API, or UI outputs.
+5. **ADR Requirement for Shared Contracts**: Any change to shared JSON schemas (`schemas/`), `crates/contracts`, graph semantics, clock/completeness rules, alignment contracts, or public CLI/HTTP v1 APIs **must** include or update an Architecture Decision Record in `docs/adr/`.
+
+---
+
+## Running Tests Locally
+
+### 1. Rust Workspace (Core Engine, CLI, Server, Rust SDK)
+
+Requires Rust `1.80+` (`rustfmt` and `clippy` components installed).
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Optional supply-chain check (requires `cargo-deny`):
+
+```bash
+cargo deny check licenses bans sources
+```
+
+### 2. C# / .NET SDK & Reference App
+
+Requires .NET 10 SDK.
+
+```bash
+dotnet build sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release
+dotnet test sdk/dotnet/SystemCircuit.Sdk.sln --configuration Release --no-build
+
+dotnet build examples/synthetic-order-csharp --configuration Release
+dotnet test examples/synthetic-order-csharp --configuration Release --no-build
+```
+
+### 3. TypeScript / Node.js SDK
+
+Requires Node.js 22+.
+
+```bash
+cd sdk/node
+npm install
+npm test
+```
+
+### 4. Python SDK
+
+Requires Python 3.12+.
+
+```bash
+cd sdk/python
+PYTHONPATH=src python -m unittest discover -s tests -v
+```
+
+### 5. Go SDK
+
+Requires Go 1.22+.
+
+```bash
+cd sdk/go
+go test -v ./...
+```
+
+### 6. Java SDK
+
+Requires JDK 17 (Temurin) and Maven.
+
+```bash
+cd sdk/java
+mvn -B test
+```
+
+### 7. C++17 SDK
+
+Requires CMake and a C++17 compiler.
+
+```bash
+cmake -S sdk/cpp -B sdk/cpp/build
+cmake --build sdk/cpp/build
+ctest --test-dir sdk/cpp/build --output-on-failure
+```
+
+### 8. Web Explorer UI
+
+Requires Node.js 22+.
+
+```bash
+cd ui
+npm ci
+npm run build
+```
+
+---
+
+## Pull Request Checklist
+
+Before opening a pull request, please verify:
+
+- [ ] Code is formatted and lint-clean (`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` for Rust changes).
+- [ ] All relevant unit and integration tests pass for the touched language(s)/crate(s).
+- [ ] No `unsafe` code introduced in Rust crates.
+- [ ] No AI/LLM runtime dependencies or non-permissive licenses added (`deny.toml` passes).
+- [ ] Any shared contract, schema, or semantic change is documented in `docs/adr/` and checked against `schemas/`.
+- [ ] Security invariants are preserved (path-traversal checks, PII redaction allowlist, loopback-only defaults, HTML/JS escaping).
+- [ ] Unknowns, warnings, and caveats remain visible in all CLI, API, and UI outputs.
+- [ ] Documentation (`README.md`, `docs/`, or SDK READMEs) is updated if user-facing behavior changed.
+
+---
+
+## Licensing
+
+By contributing to SystemCircuit, you agree that your contributions will be licensed under the [Apache License, Version 2.0](LICENSE).
